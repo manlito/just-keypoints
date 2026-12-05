@@ -113,7 +113,13 @@ class Context {
         options.fastMathEnabled = NO;
 #pragma clang diagnostic pop
       }
-      if (fp16_) options.preprocessorMacros = @{@"JKP_FP16" : @1};
+      if (@available(macOS 11.0, iOS 14.0, *)) {
+        has_sgemm_ = [device_ supportsFamily:MTLGPUFamilyApple7];
+      }
+      NSMutableDictionary* macros = [NSMutableDictionary dictionary];
+      if (fp16_) macros[@"JKP_FP16"] = @1;
+      if (has_sgemm_) macros[@"JKP_SIMDGROUP_MATRIX"] = @1;
+      if (macros.count > 0) options.preprocessorMacros = macros;
       NSError* error = nil;
       library_ = [device_ newLibraryWithSource:@(kJkpMetalSource) options:options error:&error];
       if (!library_) fail("shader compilation failed: " + describe_error(error));
@@ -151,6 +157,24 @@ class Context {
     if (profile_) {
       key_ = tag_.empty() ? std::string(name) : tag_ + "  " + name;
       if (std::strcmp(name, "k_image") == 0) ++frames_;
+      sync();
+    }
+  }
+
+  // Encodes `name` over explicit 3-D threadgroup grid and threadgroup size.
+  template <typename... Args>
+  void run_groups(const char* name, MTLSize groups, MTLSize group_size, const Args&... args) {
+    if (groups.width == 0 || groups.height == 0 || groups.depth == 0) return;
+    @autoreleasepool {
+      id<MTLComputePipelineState> pipeline = this->pipeline(name);
+      id<MTLComputeCommandEncoder> enc = encoder();
+      [enc setComputePipelineState:pipeline];
+      NSUInteger index = 0;
+      (bind(enc, index++, args), ...);
+      [enc dispatchThreadgroups:groups threadsPerThreadgroup:group_size];
+    }
+    if (profile_) {
+      key_ = tag_.empty() ? std::string(name) : tag_ + "  " + name;
       sync();
     }
   }
@@ -210,6 +234,7 @@ class Context {
   }
 
   bool fp16() const { return fp16_; }
+  bool has_sgemm() const { return has_sgemm_; }
 
   // Device copy of a weight tensor, made on first use and cached by its host address, so weights must stay
   // alive and unchanged for the backend's lifetime (see jkp_ctx).
@@ -236,6 +261,24 @@ class Context {
         else static_cast<float*>([b contents])[t * cpad + oc] = v;
       }
     params_tiled_[key] = b;
+    return {b, 0};
+  }
+  // Packs SDDH offset0_w [m2, C, K, K] into [K*K*C, m2] float32 row-major (q outer, ch inner) for GEMM.
+  View param_sddh_off0(const Param& p) {
+    auto it = params_off0_.find(p.data);
+    if (it != params_off0_.end()) return {it->second, 0};
+    const size_t m2 = static_cast<size_t>(p.shape[0]), c = static_cast<size_t>(p.shape[1]);
+    const size_t kk = static_cast<size_t>(p.shape[2]) * p.shape[3];
+    const size_t n = kk * c * m2;
+    id<MTLBuffer> b = [device_ newBufferWithLength:std::max<size_t>(n * sizeof(float), 16)
+                                           options:MTLResourceStorageModeShared];
+    if (!b) fail("out of memory for weights");
+    float* dst = static_cast<float*>([b contents]);
+    for (size_t j = 0; j < m2; ++j)
+      for (size_t ch = 0; ch < c; ++ch)
+        for (size_t q = 0; q < kk; ++q)
+          dst[(q * c + ch) * m2 + j] = p.data[(j * c + ch) * kk + q];
+    params_off0_[p.data] = b;
     return {b, 0};
   }
 
@@ -328,7 +371,9 @@ class Context {
   std::map<std::string, id<MTLComputePipelineState>> pipelines_;
   std::map<const float*, id<MTLBuffer>> params_, params_half_;
   std::map<std::pair<const float*, int>, id<MTLBuffer>> params_tiled_;
+  std::map<const float*, id<MTLBuffer>> params_off0_;
   bool fp16_ = false;
+  bool has_sgemm_ = false;
   id<MTLCommandBuffer> command_ = nil;
   id<MTLComputeCommandEncoder> encoder_ = nil;
   std::multimap<size_t, id<MTLBuffer>> free_, pending_;
@@ -359,59 +404,64 @@ class Buffer {
   id<MTLBuffer> b_;
 };
 
-// Ordered selection on a map of n non-negative floats, on the device. Counting is a round trip to the host,
-// which computes the per-block offsets (exclusive prefix sum) in shared memory.
+// Ordered selection on a map of n non-negative floats, on the device.
+// scan(), write() and top() run completely on the device with zero host round trips.
 class Selection {
  public:
   Selection(const ContextPtr& ctx, const View& v, int n)
-      : ctx_(ctx), v_(v), n_(n), blocks_((n + kScanBlock - 1) / kScanBlock), offsets_(ctx, static_cast<size_t>(blocks_) + 1, true) {}
+      : ctx_(ctx), v_(v), n_(n), blocks_((n + kScanBlock - 1) / kScanBlock), offsets_(ctx, static_cast<size_t>(blocks_) + 1) {}
 
+  // Per-block offsets of {v `mode` th} (total at offsets_[blocks_]), without a host round trip.
+  void scan(int mode, float th) {
+    ctx_->run_groups("k_select_count_blk", MTLSizeMake(blocks_, 1, 1), MTLSizeMake(kScanBlock, 1, 1), v_, n_, mode, th,
+                     offsets_.view());
+    ctx_->run_groups("k_select_scan_blk", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), offsets_.view(), blocks_);
+  }
   // Number of {v `mode` th}; leaves the per-block offsets for write().
   int count(int mode, float th) {
-    ctx_->run("k_select_count", blocks_, v_, n_, mode, th, offsets_.view());
+    scan(mode, th);
     ctx_->sync();
-    unsigned* o = offsets_.host();
-    unsigned sum = 0;
-    for (int b = 0; b < blocks_; ++b) {
-      unsigned c = o[b];
-      o[b] = sum;
-      sum += c;
-    }
-    o[blocks_] = sum;
-    return static_cast<int>(sum);
+    return static_cast<int>(offsets_.host()[blocks_]);
   }
-  // Writes the first `limit` of that set in raster order; must follow the matching count().
+  // Writes the first `limit` of that set in raster order; must follow the matching scan() or count().
   void write(int mode, float th, int limit, const View& dst) {
-    ctx_->run("k_select_write", blocks_, v_, n_, mode, th, offsets_.view(), static_cast<unsigned>(limit), dst);
+    ctx_->run_groups("k_select_write_blk", MTLSizeMake(blocks_, 1, 1), MTLSizeMake(kScanBlock, 1, 1), v_, n_, mode, th,
+                     offsets_.view(), static_cast<unsigned>(limit), dst);
   }
-  // Indices of the `best` (<= n) highest values, best first, ties in raster order.
-  void top(int best, const View& dst) {
-    // Radix select for the value of the `best`-th highest, 16 bits of the float bits per pass (each pass
-    // is a round trip to the host).
+  // Indices of the `best` (<= n) highest values, best first, ties in raster order (zero host round trips).
+  // When clamp_positive is true, clamps `best` on the device to the count of elements > 0 and stores the
+  // effective count in state[4].
+  void top_dev(int max_best, const View& dst, const View& state, bool clamp_positive) {
+    if (max_best <= 0) return;
+    if (clamp_positive) scan(kGreater, 0.0f);
+    ctx_->run("k_radix_init", 1, state, static_cast<unsigned>(max_best), offsets_.view(blocks_),
+              clamp_positive ? 1 : 0);
     const int bins = 65536;
-    Buffer<unsigned> hist(ctx_, bins, true);
-    unsigned prefix = 0, mask = 0;
-    int remaining = best;  // how many are still needed from the values matching the prefix
+    Buffer<unsigned> hist(ctx_, bins);
+    const int hblocks = (n_ + 1023) / 1024;
     for (int shift = 16; shift >= 0; shift -= 16) {
-      std::memset(hist.host(), 0, bins * sizeof(unsigned));  // idle: the previous pass synced
-      ctx_->run("k_histogram", n_, v_, n_, mask, prefix, shift, hist.view());
-      ctx_->sync();
-      const unsigned* hv = hist.host();
-      int bin = bins - 1;
-      for (; bin > 0 && static_cast<long long>(hv[bin]) < remaining; --bin) remaining -= static_cast<int>(hv[bin]);
-      prefix |= static_cast<unsigned>(bin) << shift;
-      mask |= 65535u << shift;
+      ctx_->run("k_zero_u32", (bins + 3) / 4, hist.view(), bins);
+      ctx_->run_groups("k_histogram_dev", MTLSizeMake(hblocks, 1, 1), MTLSizeMake(256, 1, 1), v_, n_, shift, state,
+                       hist.view());
+      ctx_->run_groups("k_radix_step", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), hist.view(), state, shift);
     }
-    float kth;
-    std::memcpy(&kth, &prefix, sizeof(kth));
-    // Everything above that value, then the first `remaining` equal to it in raster order.
-    const int above = best - remaining;
-    Buffer<int> unsorted(ctx_, best);
-    if (count(kGreater, kth) != above) fail("top-k selection is inconsistent");
-    write(kGreater, kth, above, unsorted.view());
-    count(kEqual, kth);
-    write(kEqual, kth, remaining, unsorted.view(above));
-    ctx_->run("k_rank_sort", best, v_, unsorted.view(), best, dst);
+    Buffer<int> unsorted(ctx_, max_best);
+    ctx_->run_groups("k_select_count_blk_dev", MTLSizeMake(blocks_, 1, 1), MTLSizeMake(kScanBlock, 1, 1), v_, n_,
+                     kGreater, state, offsets_.view());
+    ctx_->run_groups("k_select_scan_blk", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), offsets_.view(), blocks_);
+    ctx_->run_groups("k_select_write_blk_dev", MTLSizeMake(blocks_, 1, 1), MTLSizeMake(kScanBlock, 1, 1), v_, n_,
+                     kGreater, offsets_.view(), state, unsorted.view());
+    ctx_->run_groups("k_select_count_blk_dev", MTLSizeMake(blocks_, 1, 1), MTLSizeMake(kScanBlock, 1, 1), v_, n_,
+                     kEqual, state, offsets_.view());
+    ctx_->run_groups("k_select_scan_blk", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), offsets_.view(), blocks_);
+    ctx_->run_groups("k_select_write_blk_dev", MTLSizeMake(blocks_, 1, 1), MTLSizeMake(kScanBlock, 1, 1), v_, n_,
+                     kEqual, offsets_.view(), state, unsorted.view());
+    ctx_->run_groups("k_rank_sort_dev", MTLSizeMake((max_best + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1), v_,
+                     unsorted.view(), state, dst);
+  }
+  void top(int best, const View& dst) {
+    Buffer<unsigned> state(ctx_, 5);
+    top_dev(best, dst, state.view(), false);
   }
 
  private:
@@ -504,7 +554,7 @@ void MetalTensor::store() const {
     const int count = x.c * p.height * p.width;
     if (p.scales[i] == 1) {
       ctx->tag(format("concat c%d %dx%d", x.c, p.width, p.height));
-      ctx->run("k_copy", count, x.d(), count, out->view(bytes(pos)));
+      ctx->run("k_copy", (count + 3) / 4, x.d(), count, out->view(bytes(pos)));
     } else {
       ctx->tag(format("upsample%d c%d -> %dx%d", p.scales[i], x.c, p.width, p.height));
       ctx->run("k_upsample", count, x.d(), x.c, x.h, x.w, p.height, p.width, upsample_ratio(x.w, p.width),
@@ -549,7 +599,7 @@ class MetalOps : public Ops {
     ctx_->tag(format("image %dx%d", width, height));
     Buffer<uint8_t> src(ctx_, bytes, true);
     std::memcpy(src.host(), data, bytes);
-    ctx_->run("k_image", out->size(), src.view(), stride, channels, width, height, out->d());
+    ctx_->run("k_image", static_cast<long long>(width) * height, src.view(), stride, channels, width, height, out->d());
     return out;
   }
 
@@ -572,30 +622,145 @@ class MetalOps : public Ops {
   }
 
   TensorPtr conv2d(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
+    return conv2d_impl(xp, weight, bias, act, false);
+  }
+
+  TensorPtr conv2d_reflect(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
+    const int k = weight.shape[2], p = k / 2;
+    if (p >= xp->h || p >= xp->w) throw std::runtime_error("conv2d_reflect: padding does not fit the tensor");
+    if (k == 3 || k == 5) return conv2d_impl(xp, weight, bias, act, true);
+    return Ops::conv2d_reflect(xp, weight, bias, act);
+  }
+
+  TensorPtr conv2d_impl(const TensorPtr& xp, const Param& weight, const Param* bias, Act act, bool reflect) {
     const MetalTensor& x = dev(xp);
     const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2];
     if (cin != x.c || weight.shape[3] != k || k % 2 == 0) throw std::runtime_error("conv2d: shape mismatch");
     real_only(x);
     // FP16: the sigmoid layer produces the score map, which stays float (see the top of the file), and so do
     // XFeat's 65 keypoint logits (a 1x1 convolution without activation), so that its heatmap does not tie.
-    const bool f32_out = ctx_->fp16() && ((act == Act::Sigmoid && cout <= 4 && (k == 1 || k == 3)) ||
-                                          (act == Act::None && cout == 65 && k == 1));
+    const bool f32_out = !reflect && ctx_->fp16() && ((act == Act::Sigmoid && cout <= 4 && (k == 1 || k == 3)) ||
+                                                      (act == Act::None && cout == 65 && k == 1));
     MetalPtr out = make(cout, x.h, x.w, ctx_->fp16() && !f32_out);
-    ctx_->tag(format("conv%dx%d %3d->%-3d %4dx%-4d", k, k, cin, cout, x.w, x.h));
+    ctx_->tag(format("conv%dx%d%s %3d->%-3d %4dx%-4d", k, k, reflect ? "_r" : "", cin, cout, x.w, x.h));
     const View b = ctx_->param(bias ? *bias : weight);  // a dummy binding without a bias
-    if (k == 1 && x.pyramid && !x.pyramid->normalized && !f32_out) {
-      const int t = tile(cout) > 16 ? 16 : tile(cout);
+    const int hw = x.h * x.w;
+    if (!reflect && k == 1 && x.pyramid && !x.pyramid->normalized && !f32_out) {
+      const int t = std::min(tile(cout), 16);
       const auto& parts = x.pyramid->parts;
+      const PyramidArgs pa = x.pyramid_args();
       auto part = [&](size_t i) { return parts[i < parts.size() ? i : 0]->d(); };
-      ctx_->run(format("k_conv1x1_pyramid_t%d", t).c_str(), static_cast<long long>((cout + t - 1) / t) * x.h * x.w,
-                part(0), part(1), part(2), part(3), x.pyramid_args(), ctx_->param_tiled(weight, t), b, bias ? 1 : 0,
-                cout, act_id(act), out->d());
-    } else if (k == 1 || k == 3 || k == 5) {
-      const int t = f32_out ? 4 : tile(cout);
-      const long long threads = static_cast<long long>((cout + t - 1) / t) * x.h * x.w;
+      bool any_coarse = false;
+      for (size_t i = 1; i < parts.size(); ++i)
+        if (pa.scale[i] > 1) any_coarse = true;
+      if (any_coarse && pa.scale[0] == 1 && pa.c[0] <= 64 && x.w >= 32) {
+        const View w_all = ctx_->param_tiled(weight, t);
+        const int blocks = (cout + t - 1) / t;
+        const size_t ch_bytes = static_cast<size_t>(blocks) * t * elem();
+        std::unique_ptr<Buffer<uint8_t>> qbuf[3];
+        int base = pa.c[0];
+        const std::string kpart = format("k_conv1x1_smem_t%d", t);
+        for (size_t i = 1; i < parts.size(); ++i) {
+          const MetalTensor& pt = *parts[i];
+          const int phw = pt.h * pt.w;
+          qbuf[i - 1] = std::make_unique<Buffer<uint8_t>>(ctx_, static_cast<size_t>(cout) * phw * elem());
+          const View wp = {w_all.buffer, w_all.offset + static_cast<size_t>(base) * ch_bytes};
+          MTLSize pgrid = MTLSizeMake((phw + 511) / 512, blocks, 1);
+          ctx_->run_groups(kpart.c_str(), pgrid, MTLSizeMake(256, 1, 1), pt.d(), wp, b, 0, pt.c, cout, phw, kActNone,
+                           qbuf[i - 1]->view());
+          base += pt.c;
+        }
+        auto qview = [&](size_t idx) { return qbuf[idx] ? qbuf[idx]->view() : qbuf[0]->view(); };
+        MTLSize grid = MTLSizeMake((x.w + 63) / 64, (x.h + 7) / 8, blocks);
+        ctx_->run_groups(format("k_conv1x1_pyramid_fuse_t%d", t).c_str(), grid, MTLSizeMake(32, 8, 1), part(0),
+                         qview(0), qview(1), qview(2), pa, w_all, b, bias ? 1 : 0, cout, act_id(act), out->d());
+      } else if (x.c <= 128 && x.w >= 32) {
+        MTLSize grid = MTLSizeMake((x.w + 63) / 64, (x.h + 7) / 8, (cout + t - 1) / t);
+        ctx_->run_groups(format("k_conv1x1_pyramid_smem_t%d", t).c_str(), grid, MTLSizeMake(32, 8, 1),
+                         part(0), part(1), part(2), part(3), pa, ctx_->param_tiled(weight, t), b,
+                         bias ? 1 : 0, cout, act_id(act), out->d());
+      } else {
+        ctx_->run(format("k_conv1x1_pyramid_t%d", t).c_str(), static_cast<long long>((cout + t - 1) / t) * hw,
+                  part(0), part(1), part(2), part(3), pa, ctx_->param_tiled(weight, t), b, bias ? 1 : 0,
+                  cout, act_id(act), out->d());
+      }
+    } else if (k == 3) {
+      const View xv = x.d();  // materialize pyramid before tagging
+      ctx_->tag(format("conv3x3%s %3d->%-3d %4dx%-4d", reflect ? "_r" : "", cin, cout, x.w, x.h));
+      if (ctx_->fp16() && ctx_->has_sgemm() && !f32_out && cout >= 16 && cin >= 16 && hw >= 256) {
+        const View w16 = ctx_->param_tiled(weight, 16);
+        if (cout < 32 && x.h >= 8) {
+          MTLSize grid = MTLSizeMake((x.w + 31) / 32, (x.h + 7) / 8, (cout + 15) / 16);
+          ctx_->run_groups(format("k_conv3x3_sgemm%s_m16_2r", reflect ? "_r" : "").c_str(), grid,
+                           MTLSizeMake(128, 1, 1), xv, w16, b, bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act), out->d());
+        } else {
+          const int bm = cout >= 32 ? 32 : 16;
+          MTLSize grid = MTLSizeMake((x.w + 31) / 32, (x.h + 3) / 4, (cout + bm - 1) / bm);
+          ctx_->run_groups(format("k_conv3x3_sgemm%s_m%d", reflect ? "_r" : "", bm).c_str(), grid,
+                           MTLSizeMake(128, 1, 1), xv, w16, b, bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act), out->d());
+        }
+        return out;
+      }
+      if (!ctx_->fp16() && !f32_out && cin >= 32 && cout >= 32 && x.w >= 64 && x.h >= 8 && (reflect || hw >= 32768)) {
+        const View w = ctx_->param_tiled(weight, 8);
+        MTLSize grid = MTLSizeMake((x.w + 63) / 64, (x.h + 7) / 8, (cout + 7) / 8);
+        ctx_->run_groups(format("k_conv3x3_smem4%s_t8", reflect ? "_r" : "").c_str(), grid, MTLSizeMake(32, 4, 1), xv,
+                         w, b, bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act), out->d());
+        return out;
+      }
+      const int t_smem = f32_out ? 4 : (cout == 12 ? 12 : std::min(tile(cout), 8));
+      if (reflect || (x.w >= 32 && x.h >= 8 && hw >= 32768)) {
+        const View w = ctx_->param_tiled(weight, t_smem);
+        MTLSize grid = MTLSizeMake((x.w + 31) / 32, (x.h + 7) / 8, (cout + t_smem - 1) / t_smem);
+        ctx_->run_groups(format("k_conv3x3_smem%s_t%d%s", reflect ? "_r" : "", t_smem, f32_out ? "_f32" : "").c_str(),
+                         grid, MTLSizeMake(32, 4, 1), xv, w, b, bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act),
+                         out->d());
+      } else {
+        const int t = f32_out ? 4 : tile(cout);
+        const View w = ctx_->param_tiled(weight, t);
+        const long long threads = static_cast<long long>((cout + t - 1) / t) * hw;
+        ctx_->run(format("k_conv2d_t%d_k3%s", t, f32_out ? "_f32" : "").c_str(), threads, xv, w, b, bias ? 1 : 0,
+                  cin, cout, x.h, x.w, act_id(act), out->d());
+      }
+    } else if (k == 1) {
+      if (ctx_->fp16() && ctx_->has_sgemm() && cout >= 16 && cin >= 16 && hw >= 512) {
+        const int bm = (f32_out || cout >= 32) ? 32 : 16;
+        const View w16 = ctx_->param_tiled(weight, 16);
+        if (!f32_out && hw < 4096) {
+          MTLSize grid = MTLSizeMake((hw + 63) / 64, (cout + bm - 1) / bm, 1);
+          ctx_->run_groups(format("k_conv1x1_sgemm_n64_m%d", bm).c_str(), grid, MTLSizeMake(128, 1, 1), x.d(), w16, b,
+                           bias ? 1 : 0, cin, cout, hw, act_id(act), out->d());
+        } else {
+          MTLSize grid = MTLSizeMake((hw + 127) / 128, (cout + bm - 1) / bm, 1);
+          ctx_->run_groups(format("k_conv1x1_sgemm_m%d%s", bm, f32_out ? "_f32" : "").c_str(), grid,
+                           MTLSizeMake(128, 1, 1), x.d(), w16, b, bias ? 1 : 0, cin, cout, hw, act_id(act), out->d());
+        }
+        return out;
+      }
+      const int t_smem = f32_out ? (cout == 65 ? 16 : 4) : (cout == 12 ? 12 : std::min(tile(cout), 8));
+      const View w = ctx_->param_tiled(weight, t_smem);
+      if (hw >= 512) {
+        MTLSize grid = MTLSizeMake((hw + 511) / 512, (cout + t_smem - 1) / t_smem, 1);
+        ctx_->run_groups(format("k_conv1x1_smem_t%d%s", t_smem, f32_out ? "_f32" : "").c_str(), grid,
+                         MTLSizeMake(256, 1, 1), x.d(), w, b, bias ? 1 : 0, cin, cout, hw, act_id(act), out->d());
+      } else {
+        const int tf = f32_out ? 4 : tile(cout);
+        const long long threads = static_cast<long long>((cout + tf - 1) / tf) * hw;
+        ctx_->run(format("k_conv2d_t%d_k1%s", tf, f32_out ? "_f32" : "").c_str(), threads, x.d(),
+                  ctx_->param_tiled(weight, tf), b, bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act), out->d());
+      }
+    } else if (k == 5) {
+      const int t = tile(cout);
       const View w = ctx_->param_tiled(weight, t);
-      ctx_->run(format("k_conv2d_t%d_k%d%s", t, k, f32_out ? "_f32" : "").c_str(), threads, x.d(), w, b, bias ? 1 : 0, cin, cout, x.h, x.w,
-                act_id(act), out->d());
+      if ((reflect && t <= 16) || (!reflect && t == 4 && x.w >= 32 && x.h >= 8)) {
+        MTLSize grid = MTLSizeMake((x.w + 63) / 64, (x.h + 7) / 8, (cout + t - 1) / t);
+        ctx_->run_groups(format("k_conv5x5_smem%s_t%d", reflect ? "_r" : "", t).c_str(), grid,
+                         MTLSizeMake(32, 4, 1), x.d(), w, b, bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act), out->d());
+      } else {
+        const long long threads = static_cast<long long>((cout + t - 1) / t) * hw;
+        ctx_->run(format("k_conv2d_t%d_k5", t).c_str(), threads, x.d(), w, b, bias ? 1 : 0, cin, cout, x.h, x.w,
+                  act_id(act), out->d());
+      }
     } else {
       ctx_->run("k_conv2d", out->size(), x.d(), ctx_->param(weight), b, bias ? 1 : 0, cin, cout, x.h, x.w, k, act_id(act),
                 out->d());
@@ -616,9 +781,30 @@ class MetalOps : public Ops {
     Buffer<uint8_t> col(ctx_, static_cast<size_t>(count(static_cast<long long>(cin) * 9 * hw)) * elem());
     ctx_->run("k_deform_sample", 9LL * hw, x.d(), dev(offset).d(), cin, h, w, max_offset, col.view());
     MetalPtr out = make(cout, h, w);
-    const int t = tile(cout);
-    ctx_->run(format("k_deform_sum_t%d", t).c_str(), static_cast<long long>((cout + t - 1) / t) * hw, col.view(),
-              ctx_->param_tiled(weight, t), ctx_->param(bias), cin * 9, cout, hw, act_id(act), out->d());
+    if (ctx_->fp16() && ctx_->has_sgemm() && cout >= 16 && hw >= 256) {
+      if (hw < 4096) {
+        const int bm = 16;
+        MTLSize grid = MTLSizeMake((hw + 63) / 64, (cout + bm - 1) / bm, 1);
+        ctx_->run_groups("k_conv1x1_sgemm_n64_m16", grid, MTLSizeMake(128, 1, 1), col.view(),
+                         ctx_->param_tiled(weight, 16), ctx_->param(bias), 1, cin * 9, cout, hw, act_id(act), out->d());
+      } else {
+        const int bm = cout >= 32 ? 32 : 16;
+        MTLSize grid = MTLSizeMake((hw + 127) / 128, (cout + bm - 1) / bm, 1);
+        ctx_->run_groups(format("k_conv1x1_sgemm_m%d", bm).c_str(), grid, MTLSizeMake(128, 1, 1), col.view(),
+                         ctx_->param_tiled(weight, 16), ctx_->param(bias), 1, cin * 9, cout, hw, act_id(act), out->d());
+      }
+      return out;
+    }
+    const int t = std::min(tile(cout), 8);
+    if (hw >= 512) {
+      MTLSize grid = MTLSizeMake((hw + 511) / 512, (cout + t - 1) / t, 1);
+      ctx_->run_groups(format("k_conv1x1_smem_t%d", t).c_str(), grid, MTLSizeMake(256, 1, 1), col.view(),
+                       ctx_->param_tiled(weight, t), ctx_->param(bias), 1, cin * 9, cout, hw, act_id(act), out->d());
+    } else {
+      const int tf = tile(cout);
+      ctx_->run(format("k_deform_sum_t%d", tf).c_str(), static_cast<long long>((cout + tf - 1) / tf) * hw, col.view(),
+                ctx_->param_tiled(weight, tf), ctx_->param(bias), cin * 9, cout, hw, act_id(act), out->d());
+    }
     return out;
   }
 
@@ -628,7 +814,7 @@ class MetalOps : public Ops {
     if (a.size() != b.size()) throw std::runtime_error("add: shape mismatch");
     MetalPtr out = make(a.c, a.h, a.w);
     ctx_->tag(format("add c%d %dx%d", a.c, a.w, a.h));
-    ctx_->run("k_add", out->size(), a.d(), b.d(), out->size(), act_id(act), out->d());
+    ctx_->run("k_add", (out->size() + 3) / 4, a.d(), b.d(), out->size(), act_id(act), out->d());
     return out;
   }
 
@@ -667,7 +853,7 @@ class MetalOps : public Ops {
     for (const auto& t : xs) {
       const MetalTensor& x = dev(t);
       real_only(x);
-      ctx_->run("k_copy", x.size(), x.d(), x.size(), out->at(pos));
+      ctx_->run("k_copy", (x.size() + 3) / 4, x.d(), x.size(), out->at(pos));
       pos += x.size();
     }
     return out;
@@ -724,21 +910,15 @@ class MetalOps : public Ops {
     if (sm.half) fail("detect needs a float score map");
     ctx_->tag(format("detect %dx%d", w, h));
 
-    // Non-maximum suppression (simple_nms from SuperGlue, two refinement rounds).
+    // Non-maximum suppression (simple_nms from SuperGlue, two refinement rounds), fused 2D max-filter passes.
     Buffer<float> nms(ctx_, n);
     {
-      Buffer<float> tmp(ctx_, n), mask(ctx_, n), pooled_mask(ctx_, n), supp(ctx_, n), pooled_supp(ctx_, n);
-      auto max_filter = [&](const View& src, const View& dst) {
-        ctx_->run("k_max_filter", n, src, w, h, kRadius, 0, tmp.view());
-        ctx_->run("k_max_filter", n, tmp.view(), w, h, kRadius, 1, dst);
-      };
-      max_filter(s, pooled_supp.view());
-      ctx_->run("k_nms_init", n, s, pooled_supp.view(), n, mask.view());
+      Buffer<float> mask(ctx_, n), pooled_mask(ctx_, n), supp(ctx_, n);
+      MTLSize mgrid = MTLSizeMake((w + 31) / 32, (h + 7) / 8, 1), mblk = MTLSizeMake(32, 8, 1);
+      ctx_->run_groups("k_nms_init_2d", mgrid, mblk, s, w, h, mask.view());
       for (int round = 0; round < 2; ++round) {
-        max_filter(mask.view(), pooled_mask.view());
-        ctx_->run("k_nms_suppress", n, s, pooled_mask.view(), n, supp.view());
-        max_filter(supp.view(), pooled_supp.view());
-        ctx_->run("k_nms_update", n, supp.view(), pooled_supp.view(), pooled_mask.view(), n, mask.view());
+        ctx_->run_groups("k_nms_suppress_2d", mgrid, mblk, s, mask.view(), w, h, pooled_mask.view(), supp.view());
+        ctx_->run_groups("k_nms_update_2d", mgrid, mblk, supp.view(), pooled_mask.view(), w, h, mask.view());
       }
       ctx_->run("k_nms_final", n, s, mask.view(), w, h, kRadius, nms.view());
     }
@@ -815,38 +995,60 @@ class MetalOps : public Ops {
     ctx_->tag(format("detect_raco %dx%d", w, h));
 
     // Probabilities: softmax over the whole image (stats: maximum logit, sum of the exponentials).
-    const int blocks = (n + kScanBlock - 1) / kScanBlock;
-    Buffer<float> partial(ctx_, blocks), stats(ctx_, 2), prob(ctx_, n), nms(ctx_, n);
-    ctx_->run("k_softmax_block_max", blocks, lm.d(), n, partial.view());
-    ctx_->run("k_softmax_max", 1, partial.view(), blocks, stats.view());
-    ctx_->run("k_softmax_block_sum", blocks, lm.d(), n, stats.view(), partial.view());
-    ctx_->run("k_softmax_sum", 1, partial.view(), blocks, stats.view());
+    const int sblocks = (n + 1023) / 1024;
+    Buffer<float> partial(ctx_, sblocks), stats(ctx_, 2), prob(ctx_, n), nms(ctx_, n);
+    ctx_->run_groups("k_softmax_block_max_blk", MTLSizeMake(sblocks, 1, 1), MTLSizeMake(256, 1, 1), lm.d(), n,
+                     partial.view());
+    ctx_->run_groups("k_softmax_max_blk", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), partial.view(), sblocks,
+                     stats.view());
+    ctx_->run_groups("k_softmax_block_sum_blk", MTLSizeMake(sblocks, 1, 1), MTLSizeMake(256, 1, 1), lm.d(), n,
+                     stats.view(), partial.view());
+    ctx_->run_groups("k_softmax_sum_blk", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), partial.view(), sblocks,
+                     stats.view());
     ctx_->run("k_softmax_prob", n, lm.d(), n, stats.view(), prob.view());
 
     // Non-maximum suppression: keep pixels equal to the maximum of their window.
     {
-      Buffer<float> tmp(ctx_, n), pooled(ctx_, n);
-      ctx_->run("k_max_filter", n, prob.view(), w, h, r, 0, tmp.view());
-      ctx_->run("k_max_filter", n, tmp.view(), w, h, r, 1, pooled.view());
+      Buffer<float> pooled(ctx_, n);
+      if (r <= 4) {
+        ctx_->run_groups("k_max_filter_2d", MTLSizeMake((w + 31) / 32, (h + 7) / 8, 1), MTLSizeMake(32, 8, 1),
+                         prob.view(), w, h, r, pooled.view());
+      } else {
+        Buffer<float> tmp(ctx_, n);
+        ctx_->run("k_max_filter", n, prob.view(), w, h, r, 0, tmp.view());
+        ctx_->run("k_max_filter", n, tmp.view(), w, h, r, 1, pooled.view());
+      }
       ctx_->run("k_raco_nms", n, prob.view(), pooled.view(), n, nms.view());
     }
 
     // The best top_k of the maxima; suppressed pixels (zero) are not keypoints.
+    // For moderate top_k (<= 8192) clamp on device so the entire frame runs with one single sync.
     Selection select(ctx_, nms.view(), n);
-    const int kept = std::min(std::max(params.top_k, 0), select.count(kGreater, 0.0f));
-    if (kept == 0) return;
-    Buffer<int> idx(ctx_, kept);
-    select.top(kept, idx.view());
+    const int req = std::min(std::max(params.top_k, 0), n);
+    if (req == 0) return;
+    int max_kept = req;
+    bool clamp_on_dev = true;
+    if (req > 8192) {
+      max_kept = std::min(req, select.count(kGreater, 0.0f));
+      if (max_kept == 0) return;
+      clamp_on_dev = false;
+    }
+    Buffer<unsigned> state(ctx_, 5);
+    Buffer<int> idx(ctx_, max_kept);
+    select.top_dev(max_kept, idx.view(), state.view(), clamp_on_dev);
 
     // Refinement and sampling of the kept keypoints only. A missing map binds the logits as a dummy input
     // and a one-element dummy output.
-    Buffer<float> xy(ctx_, 2 * static_cast<size_t>(kept)), score(ctx_, kept), rank(ctx_, ranker_map ? kept : 1),
-        chol(ctx_, cholesky_raw ? 3 * static_cast<size_t>(kept) : 1);
+    Buffer<float> xy(ctx_, 2 * static_cast<size_t>(max_kept)), score(ctx_, max_kept),
+        rank(ctx_, ranker_map ? max_kept : 1), chol(ctx_, cholesky_raw ? 3 * static_cast<size_t>(max_kept) : 1);
     const View ranker = ranker_map ? dev(ranker_map).d() : lm.d();
     const View cholesky = cholesky_raw ? dev(cholesky_raw).d() : lm.d();
-    ctx_->run("k_raco_refine", kept, lm.d(), prob.view(), ranker, cholesky, ranker_map ? 1 : 0, cholesky_raw ? 1 : 0, w, h,
-              idx.view(), kept, k, params.temperature, xy.view(), score.view(), rank.view(), chol.view());
+    ctx_->run("k_raco_refine", max_kept, lm.d(), prob.view(), ranker, cholesky, ranker_map ? 1 : 0,
+              cholesky_raw ? 1 : 0, w, h, idx.view(), state.view(), k, params.temperature, xy.view(), score.view(),
+              rank.view(), chol.view());
     ctx_->sync();
+    const int kept = static_cast<int>(state.host()[4]);
+    if (kept == 0) return;
     out->xy.assign(xy.host(), xy.host() + 2 * static_cast<size_t>(kept));
     out->score.assign(score.host(), score.host() + kept);
     if (ranker_map) out->rank.assign(rank.host(), rank.host() + kept);
@@ -867,17 +1069,16 @@ class MetalOps : public Ops {
   TensorPtr gray_instance_norm(const TensorPtr& xp) override {
     const MetalTensor& x = dev(xp);
     real_only(x);
-    const int n = x.h * x.w, blocks = (n + kScanBlock - 1) / kScanBlock;
+    const int n = x.h * x.w, blocks = (n + 1023) / 1024;
     MetalPtr out = make(1, x.h, x.w);
     ctx_->tag(format("gray_instance_norm %dx%d", x.w, x.h));
-    // Two levels of block sums, then one thread for the last few hundred.
-    const int blocks2 = (blocks + kScanBlock - 1) / kScanBlock;
-    Buffer<float> g(ctx_, n), partial(ctx_, blocks), partial2(ctx_, blocks2), stats(ctx_, 2);
+    Buffer<float> g(ctx_, n), partial(ctx_, blocks), stats(ctx_, 2);
     ctx_->run("k_gray", n, x.d(), x.c, n, g.view());
     for (int mode = 0; mode < 2; ++mode) {
-      ctx_->run("k_moments_block", blocks, g.view(), n, stats.view(), mode, partial.view());
-      ctx_->run("k_moments_block", blocks2, partial.view(), blocks, stats.view(), 0, partial2.view());
-      ctx_->run("k_moments_total", 1, partial2.view(), blocks2, mode, stats.view());
+      ctx_->run_groups("k_moments_block_blk", MTLSizeMake(blocks, 1, 1), MTLSizeMake(256, 1, 1), g.view(), n,
+                       stats.view(), mode, partial.view());
+      ctx_->run_groups("k_moments_total_blk", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), partial.view(), blocks,
+                       mode, stats.view());
     }
     ctx_->run("k_instance_norm", n, g.view(), n, stats.view(), out->d());
     return out;
@@ -892,6 +1093,14 @@ class MetalOps : public Ops {
     MetalPtr out = make(cout, oh, ow);
     ctx_->tag(format("conv3x3/2 %3d->%-3d %4dx%-4d", cin, cout, x.w, x.h));
     const View b = ctx_->param(bias ? *bias : weight);
+    if (ctx_->fp16() && ctx_->has_sgemm() && cout >= 16 && cin >= 8 && oh * ow >= 256) {
+      const int bm = cout >= 32 ? 32 : 16;
+      MTLSize grid = MTLSizeMake((ow + 15) / 16, (oh + 3) / 4, (cout + bm - 1) / bm);
+      ctx_->run_groups(format("k_conv3x3_s2_sgemm_m%d", bm).c_str(), grid, MTLSizeMake(128, 1, 1), x.d(),
+                       ctx_->param_tiled(weight, 16), b, bias ? 1 : 0, cin, cout, x.h, x.w, oh, ow, act_id(act),
+                       out->d());
+      return out;
+    }
     ctx_->run(format("k_conv2d_s2_t%d_k3", t).c_str(), static_cast<long long>((cout + t - 1) / t) * oh * ow, x.d(),
               ctx_->param_tiled(weight, t), b, bias ? 1 : 0, cin, cout, x.h, x.w, oh, ow, act_id(act), out->d());
     return out;
@@ -922,21 +1131,39 @@ class MetalOps : public Ops {
     Buffer<float> heat(ctx_, n), score(ctx_, n);
     ctx_->run("k_xfeat_heat", h8 * w8, lg.d(), h8, w8, heat.view());
     {
-      Buffer<float> tmp(ctx_, n), pooled(ctx_, n);
-      ctx_->run("k_max_filter", n, heat.view(), W, H, params.window / 2, 0, tmp.view());
-      ctx_->run("k_max_filter", n, tmp.view(), W, H, params.window / 2, 1, pooled.view());
+      Buffer<float> pooled(ctx_, n);
+      const int r = params.window / 2;
+      if (r <= 4) {
+        ctx_->run_groups("k_max_filter_2d", MTLSizeMake((W + 31) / 32, (H + 7) / 8, 1), MTLSizeMake(32, 8, 1),
+                         heat.view(), W, H, r, pooled.view());
+      } else {
+        Buffer<float> tmp(ctx_, n);
+        ctx_->run("k_max_filter", n, heat.view(), W, H, r, 0, tmp.view());
+        ctx_->run("k_max_filter", n, tmp.view(), W, H, r, 1, pooled.view());
+      }
       ctx_->run("k_xfeat_score", n, heat.view(), pooled.view(), rel.d(), H, W, params.threshold, score.view());
     }
     Selection select(ctx_, score.view(), n);
-    const int kept = std::min(std::max(params.top_k, 0), select.count(kGreater, 0.0f));
-    if (kept == 0) return;
-    Buffer<int> idx(ctx_, kept), pix(ctx_, 2 * static_cast<size_t>(kept));
-    select.top(kept, idx.view());
-    Buffer<float> desc(ctx_, static_cast<size_t>(kept) * dim), s(ctx_, kept);
-    ctx_->run("k_xfeat_describe", static_cast<long long>(kept) * dim, f.d(), dim, h8, w8, score.view(), idx.view(), kept,
-              desc.view(), s.view(), pix.view());
-    ctx_->run("k_normalize_rows", kept, desc.view(), kept, dim);
+    const int req = std::min(std::max(params.top_k, 0), n);
+    if (req == 0) return;
+    int max_kept = req;
+    bool clamp_on_dev = true;
+    if (req > 8192) {
+      max_kept = std::min(req, select.count(kGreater, 0.0f));
+      if (max_kept == 0) return;
+      clamp_on_dev = false;
+    }
+    Buffer<unsigned> state(ctx_, 5);
+    Buffer<int> idx(ctx_, max_kept), pix(ctx_, 2 * static_cast<size_t>(max_kept));
+    select.top_dev(max_kept, idx.view(), state.view(), clamp_on_dev);
+    Buffer<float> desc(ctx_, static_cast<size_t>(max_kept) * dim), s(ctx_, max_kept);
+    ctx_->run("k_xfeat_describe", static_cast<long long>(max_kept) * dim, f.d(), dim, h8, w8, score.view(), idx.view(),
+              state.view(), desc.view(), s.view(), pix.view());
+    ctx_->run("k_normalize_rows_simd", static_cast<long long>(max_kept) * 32, desc.view(), max_kept, state.view(), 1,
+              dim);
     ctx_->sync();
+    const int kept = static_cast<int>(state.host()[4]);
+    if (kept == 0) return;
     out->pix.assign(pix.host(), pix.host() + 2 * static_cast<size_t>(kept));
     out->score.assign(s.host(), s.host() + kept);
     out->desc.assign(desc.host(), desc.host() + static_cast<size_t>(kept) * dim);
@@ -956,41 +1183,64 @@ class MetalOps : public Ops {
     // On a normalized pyramid the head normalizes only the pixels it reads.
     const bool lazy = f.pyramid && f.pyramid->normalized && c <= 128;  // kMaxPyramidC in kernels.metal
     const PyramidArgs args = lazy ? f.pyramid_args() : PyramidArgs();
+    const bool chw32 = lazy && args.c[0] == 32 && args.c[1] == 32 && args.c[2] == 32 && args.c[3] == 32;
     auto part = [&](size_t i) { return f.pyramid->parts[i < f.pyramid->parts.size() ? i : 0]->d(); };
+    const int m2 = 2 * M;
+    const View off0_w = ctx_->param_f32(*p.offset0_w), off0_gemm = ctx_->param_sddh_off0(*p.offset0_w);
+    const View off0_b = ctx_->param_f32(*p.offset0_b), off1_w = ctx_->param_f32(*p.offset1_w);
+    const View off1_b = ctx_->param_f32(*p.offset1_b), sf_w = ctx_->param_tiled(*p.sf_w, 1, true);
+    const View agg_w = ctx_->param_f32(*p.agg_w);
+    const bool use_sgemm = ctx_->has_sgemm();
 
     // In chunks, so the per-keypoint work buffers (M*C floats each) stay small for any keypoint count.
     const int chunk = 8192;
     for (int begin = 0; begin < total; begin += chunk) {
       const int n = std::min(chunk, total - begin);
       const long long samples = static_cast<long long>(n) * M * c;
-      Buffer<float> xy(ctx_, 2 * static_cast<size_t>(n), true), o0(ctx_, static_cast<size_t>(n) * 2 * M),
-          o1(ctx_, static_cast<size_t>(n) * 2 * M), sampled(ctx_, samples), feat(ctx_, samples),
+      Buffer<float> xy(ctx_, 2 * static_cast<size_t>(n), true), o0(ctx_, static_cast<size_t>(n) * m2),
+          o1(ctx_, static_cast<size_t>(n) * m2), sampled(ctx_, samples), feat(ctx_, samples),
           d(ctx_, static_cast<size_t>(n) * dim);
       std::memcpy(xy.host(), kpts.xy_norm.data() + 2 * static_cast<size_t>(begin), xy.size() * sizeof(float));
       if (lazy) {
         Buffer<float> patch(ctx_, static_cast<size_t>(n) * K * K * c);
-        ctx_->run("k_sddh_patch_pyramid", n * K * K, part(0), part(1), part(2), part(3), args, h, w, xy.view(), n, K,
-                  patch.view());
-        ctx_->run("k_sddh_offset0_patch", n * 2 * M, patch.view(), c, h, w, xy.view(), n, K,
-                  ctx_->param_f32(*p.offset0_w), ctx_->param_f32(*p.offset0_b), 2 * M, o0.view());
+        if (chw32)
+          ctx_->run("k_sddh_patch_pyramid_chw32", static_cast<long long>(n) * K * K * 32, part(0), part(1), part(2),
+                    part(3), args, h, w, xy.view(), n, K, patch.view());
+        else
+          ctx_->run("k_sddh_patch_pyramid", n * K * K, part(0), part(1), part(2), part(3), args, h, w, xy.view(), n, K,
+                    patch.view());
+        if (use_sgemm)
+          ctx_->run_groups("k_sddh_gemm_sgemm_selu", MTLSizeMake((m2 + 31) / 32, (n + 31) / 32, 1),
+                           MTLSizeMake(128, 1, 1), patch.view(), off0_gemm, off0_b, 1, n, m2, K * K * c, o0.view());
+        else
+          ctx_->run_groups("k_sddh_gemm_selu", MTLSizeMake((m2 + 31) / 32, (n + 31) / 32, 1), MTLSizeMake(16, 16, 1),
+                           patch.view(), off0_gemm, off0_b, 1, n, m2, K * K * c, o0.view());
       } else {
-        ctx_->run("k_sddh_offset0", n * 2 * M, f.d(), c, h, w, xy.view(), n, K, ctx_->param_f32(*p.offset0_w),
-                  ctx_->param_f32(*p.offset0_b), 2 * M, o0.view());
+        ctx_->run("k_sddh_offset0", static_cast<long long>(n) * m2, f.d(), c, h, w, xy.view(), n, K, off0_w, off0_b,
+                  m2, o0.view());
       }
-      ctx_->run("k_sddh_offset1", n * 2 * M, o0.view(), n, 2 * M, ctx_->param_f32(*p.offset1_w), ctx_->param_f32(*p.offset1_b),
-                max_offset, o1.view());
-      if (lazy)
-        ctx_->run("k_sddh_sample_pyramid", n * M, part(0), part(1), part(2), part(3), args, h, w, xy.view(), o1.view(), n,
-                  M, sampled.view());
+      ctx_->run("k_sddh_offset1", static_cast<long long>(n) * m2, o0.view(), n, m2, off1_w, off1_b, max_offset,
+                o1.view());
+      if (chw32)
+        ctx_->run("k_sddh_sample_pyramid_chw32", static_cast<long long>(n) * M * 32, part(0), part(1), part(2),
+                  part(3), args, h, w, xy.view(), o1.view(), n, M, sampled.view());
+      else if (lazy)
+        ctx_->run("k_sddh_sample_pyramid", n * M, part(0), part(1), part(2), part(3), args, h, w, xy.view(), o1.view(),
+                  n, M, sampled.view());
       else
         ctx_->run("k_sddh_sample", n * M, f.d(), c, h, w, xy.view(), o1.view(), n, M, sampled.view());
-      ctx_->run("k_sddh_sf_t16", static_cast<long long>(n) * M * ((c + 15) / 16), sampled.view(), count(samples), c,
-                ctx_->param_tiled(*p.sf_w, 16, true), feat.view());
-      if (dim % 16 == 0)
-        ctx_->run("k_sddh_aggregate_t16", n * (dim / 16), feat.view(), n, M * c, dim, ctx_->param_f32(*p.agg_w), d.view());
-      else
-        ctx_->run("k_sddh_aggregate", n * dim, feat.view(), n, M * c, dim, ctx_->param_f32(*p.agg_w), d.view());
-      ctx_->run("k_normalize_rows", n, d.view(), n, dim);
+      if (use_sgemm) {
+        ctx_->run_groups("k_sddh_gemm_sgemm_selu", MTLSizeMake((c + 31) / 32, (n * M + 31) / 32, 1),
+                         MTLSizeMake(128, 1, 1), sampled.view(), sf_w, off0_b, 0, n * M, c, c, feat.view());
+        ctx_->run_groups("k_sddh_gemm_sgemm_none", MTLSizeMake((dim + 31) / 32, (n + 31) / 32, 1),
+                         MTLSizeMake(128, 1, 1), feat.view(), agg_w, off0_b, 0, n, dim, M * c, d.view());
+      } else {
+        ctx_->run_groups("k_sddh_gemm_selu", MTLSizeMake((c + 31) / 32, (n * M + 31) / 32, 1), MTLSizeMake(16, 16, 1),
+                         sampled.view(), sf_w, off0_b, 0, n * M, c, c, feat.view());
+        ctx_->run_groups("k_sddh_gemm_none", MTLSizeMake((dim + 31) / 32, (n + 31) / 32, 1), MTLSizeMake(16, 16, 1),
+                         feat.view(), agg_w, off0_b, 0, n, dim, M * c, d.view());
+      }
+      ctx_->run("k_normalize_rows_simd", static_cast<long long>(n) * 32, d.view(), n, d.view(), 0, dim);
       ctx_->sync();
       std::memcpy(desc->data() + static_cast<size_t>(begin) * dim, d.host(), d.size() * sizeof(float));
     }

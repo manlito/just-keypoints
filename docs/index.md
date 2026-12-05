@@ -19,8 +19,8 @@ their authors'. For real work, ALIKED, RaCo and XFeat are the projects to depend
 - **Same results as the original**: in FP32 every backend finds the same keypoints as the original
   PyTorch ALIKED, with positions within 3e-4 px and descriptors within 1e-8 in cosine similarity.
   FP16 is an opt-in fast mode on the GPU backends.
-- **Fast**: 8 ms per 640x480 image on an M5 Pro (Metal), 10.5 ms FP32 / 6.4 ms FP16 on an RTX 2070 laptop (CUDA),
-  about 12 ms in Chrome (WebGPU), each with 1000 keypoints and descriptors.
+- **Fast**: 6.4 ms FP32 / 4.1 ms FP16 per 640x480 image on an M5 Pro (Metal), 10.5 ms FP32 / 6.4 ms FP16 on an
+  RTX 2070 laptop (CUDA), about 12 ms in Chrome (WebGPU), each with 1000 keypoints and descriptors.
 - **One small C API**: give it pixels, get back keypoint positions, scores and L2-normalized
   descriptors (128-dimensional from ALIKED, also for RaCo's keypoints, 64 from XFeat).
 - **Not in scope**: matching. The library stops at keypoints and descriptors; the demo's matcher lives in

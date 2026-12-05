@@ -70,7 +70,7 @@ void Raco::extract(Ops& ops, const uint8_t* data, int width, int height, int str
   TensorPtr a4 = conv2d(x4, agg_[3], Act::Selu);
   emit("a1", a1), emit("a2", a2), emit("a3", a3), emit("a4", a4);
   x1 = x2 = x3 = x4 = nullptr;
-  TensorPtr x1234 = ops.concat({a1, ops.upsample(a2, 2), ops.upsample(a3, 8), ops.upsample(a4, 32)});
+  TensorPtr x1234 = ops.upsample_concat({a1, a2, a3, a4}, {1, 2, 8, 32});
   a1 = a2 = a3 = a4 = nullptr;
   emit("x1234", x1234);
 
@@ -87,9 +87,8 @@ void Raco::extract(Ops& ops, const uint8_t* data, int width, int height, int str
   if (options.ranker) {
     TensorPtr r = x;
     for (const Block& b : ranker_) r = apply(ops, r, b);
-    int p = ranker_out_.w->shape[2] / 2;
-    r = conv2d(ops.pad_reflect(r, p), ranker_out_, Act::None);
-    ranker_map = ops.crop(r, left + p, top + p, width, height);
+    r = ops.conv2d_reflect(r, *ranker_out_.w, ranker_out_.b, Act::None);
+    ranker_map = ops.crop(r, left, top, width, height);
     emit("ranker_map", ranker_map);
   }
   x = nullptr;
@@ -100,7 +99,7 @@ void Raco::extract(Ops& ops, const uint8_t* data, int width, int height, int str
   if (options.covariance) {
     TensorPtr c = x1234;
     for (int i = 0; i < 3; ++i)
-      c = ops.crop(conv2d(ops.pad_reflect(c, 1), cov_[i], Act::LeakyRelu), 1, 1, c->w, c->h);
+      c = ops.conv2d_reflect(c, *cov_[i].w, cov_[i].b, Act::LeakyRelu);
     cholesky_raw = ops.crop(conv2d(c, cov_[3], Act::None), left, top, width, height);
     emit("cholesky_raw", cholesky_raw);
   }

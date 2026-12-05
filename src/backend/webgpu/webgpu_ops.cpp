@@ -19,6 +19,7 @@
 #include <webgpu/webgpu.h>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstdarg>
 #include <cstdio>
@@ -148,13 +149,33 @@ class Context {
     d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     ring_buf_ = wgpuDeviceCreateBuffer(device_, &d);
     ring_.assign(kSlotWords * kSlots, 0u);
+    if (const char* p = std::getenv("JKP_WEBGPU_PROFILE")) {
+      profile_ = std::atoi(p);
+      if (profile_ >= 2) {
+        WGPUBufferDescriptor sd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        sd.size = 16;
+        sd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+        sync_buf_ = wgpuDeviceCreateBuffer(device_, &sd);
+      }
+    }
   }
 
   ~Context() {
+    if (profile_ > 0 && !prof_.empty()) {
+      std::vector<std::pair<std::string, ProfEntry>> items(prof_.begin(), prof_.end());
+      std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+      double total = 0;
+      for (const auto& kv : items) total += kv.second.us;
+      std::fprintf(stderr, "\n=== JKP_WEBGPU_PROFILE (mode %d, total %.2f ms) ===\n", profile_, total / 1000.0);
+      for (const auto& kv : items)
+        std::fprintf(stderr, "  %-34s %5d calls  %8.2f ms  (%5.1f%%)\n", kv.first.c_str(), kv.second.calls,
+                     kv.second.us / 1000.0, total > 0 ? 100.0 * kv.second.us / total : 0.0);
+    }
     try {
       flush();
     } catch (...) {
     }
+    if (sync_buf_) wgpuBufferRelease(sync_buf_);
     for (auto& kv : free_) wgpuBufferRelease(kv.second);
     for (auto& kv : params_) wgpuBufferRelease(kv.second.buffer);
     for (auto& kv : params_half_) wgpuBufferRelease(kv.second.buffer);
@@ -179,42 +200,62 @@ class Context {
   template <typename... Args>
   void run(const char* name, long long n, const Args&... args) {
     if (n <= 0) return;
-    const Kernel& k = kernel(name);
-    std::vector<View> views;
-    uint32_t words[kSlotWords] = {};
-    uint32_t nwords = 0;
-    (collect(views, words, nwords, args), ...);
-    if (views.size() != k.bindings)
-      fail(std::string(name) + ": " + std::to_string(views.size()) + " buffers given, the kernel binds " +
-           std::to_string(k.bindings));
     const uint64_t groups = (static_cast<uint64_t>(n) + kGroup - 1) / kGroup;
     const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(groups, kMaxGroupsX));
     const uint64_t gy = (groups + gx - 1) / gx;
     if (gy > kMaxGroupsX) fail("grid too large");
+    run_grid(name, gx, static_cast<uint32_t>(gy), 1, args...);
+  }
+
+  // Encodes a `//@entry` kernel with an explicit 3-D workgroup grid.
+  template <typename... Args>
+  void run_grid(const char* name, uint32_t gx, uint32_t gy, uint32_t gz, const Args&... args) {
+    if (gx == 0 || gy == 0 || gz == 0) return;
+    if (gx > kMaxGroupsX || gy > kMaxGroupsX || gz > kMaxGroupsX) fail("grid too large");
+    const Kernel& k = kernel(name);
+    View views[16];
+    size_t nviews = 0;
+    uint32_t words[kSlotWords] = {};
+    uint32_t nwords = 0;
+    (collect(views, nviews, words, nwords, args), ...);
+    if (nviews != k.bindings)
+      fail(std::string(name) + ": " + std::to_string(nviews) + " buffers given, the kernel binds " +
+           std::to_string(k.bindings));
     if (slots_ == kSlots) flush();
     begin_pass();
     std::memcpy(ring_.data() + static_cast<size_t>(slots_) * kSlotWords, words, sizeof(words));
 
-    std::vector<WGPUBindGroupEntry> entries(views.size() + 1, WGPU_BIND_GROUP_ENTRY_INIT);
+    WGPUBindGroupEntry entries[17];
+    entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
     entries[0].binding = 0;
     entries[0].buffer = ring_buf_;
     entries[0].offset = kSlotBytes * slots_;
     entries[0].size = kSlotBytes;
-    for (size_t i = 0; i < views.size(); ++i) {
+    for (size_t i = 0; i < nviews; ++i) {
+      entries[i + 1] = WGPU_BIND_GROUP_ENTRY_INIT;
       entries[i + 1].binding = static_cast<uint32_t>(i + 1);
       entries[i + 1].buffer = views[i].buffer;
       entries[i + 1].size = views[i].size;
     }
     WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bd.layout = k.layout;
-    bd.entryCount = entries.size();
-    bd.entries = entries.data();
+    bd.entryCount = nviews + 1;
+    bd.entries = entries;
     WGPUBindGroup group = wgpuDeviceCreateBindGroup(device_, &bd);
     wgpuComputePassEncoderSetPipeline(pass_, k.pipeline);
     wgpuComputePassEncoderSetBindGroup(pass_, 0, group, 0, nullptr);
-    wgpuComputePassEncoderDispatchWorkgroups(pass_, gx, static_cast<uint32_t>(gy), 1);
+    wgpuComputePassEncoderDispatchWorkgroups(pass_, gx, gy, gz);
     wgpuBindGroupRelease(group);  // the encoder keeps it alive
     ++slots_;
+    if (profile_ >= 2) {
+      auto t0 = std::chrono::steady_clock::now();
+      uint32_t dummy = 0;
+      read({{sync_buf_, 0, &dummy, 4}});
+      auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      auto& e = prof_[name];
+      e.calls++;
+      e.us += us;
+    }
   }
 
   // Submits what is encoded. Does not wait.
@@ -253,6 +294,7 @@ class Context {
 
   // Submits everything, copies the ranges to the host and waits: one round trip for all of them.
   void read(const std::vector<Read>& reads) {
+    const auto prof_t0 = (profile_ == 1) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint64_t total = 0;
     std::vector<uint64_t> at;
     for (const Read& r : reads) {
@@ -294,6 +336,12 @@ class Context {
     }
     check_errors();
     if (status != WGPUMapAsyncStatus_Success) fail("read-back failed: " + msg);
+    if (profile_ == 1) {
+      auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - prof_t0).count();
+      auto& e = prof_["read_sync"];
+      e.calls++;
+      e.us += us;
+    }
   }
 
   // Pool of storage buffers, reused by size. GPU work runs in submission order and host writes flush
@@ -376,23 +424,26 @@ class Context {
     return {b, d.size};
   }
 
-  static void collect(std::vector<View>& views, uint32_t*, uint32_t&, const View& v) { views.push_back(v); }
+  static void collect(View* views, size_t& nv, uint32_t*, uint32_t&, const View& v) {
+    if (nv >= 16) fail("too many buffer arguments");
+    views[nv++] = v;
+  }
   static void push(uint32_t* words, uint32_t& n, uint32_t v) {
     if (n == kSlotWords) fail("too many scalar arguments");
     words[n++] = v;
   }
-  static void collect(std::vector<View>&, uint32_t* words, uint32_t& n, int v) {
+  static void collect(View*, size_t&, uint32_t* words, uint32_t& n, int v) {
     uint32_t u;
     std::memcpy(&u, &v, 4);
     push(words, n, u);
   }
-  static void collect(std::vector<View>&, uint32_t* words, uint32_t& n, unsigned v) { push(words, n, v); }
-  static void collect(std::vector<View>&, uint32_t* words, uint32_t& n, float v) {
+  static void collect(View*, size_t&, uint32_t* words, uint32_t& n, unsigned v) { push(words, n, v); }
+  static void collect(View*, size_t&, uint32_t* words, uint32_t& n, float v) {
     uint32_t u;
     std::memcpy(&u, &v, 4);
     push(words, n, u);
   }
-  static void collect(std::vector<View>&, uint32_t* words, uint32_t& n, const PyramidArgs& a) {
+  static void collect(View*, size_t&, uint32_t* words, uint32_t& n, const PyramidArgs& a) {
     uint32_t w[28];
     std::memcpy(w, &a, sizeof(w));
     for (uint32_t x : w) push(words, n, x);
@@ -537,14 +588,25 @@ class Context {
     if (!device_) fail("no device" + (dmsg.empty() ? "" : ": " + dmsg));
   }
 
-  // The module of one kernel instance: header, prelude, helpers it uses, its section, the entry point.
-  // Instances: k_conv2d_t8_k3 = section k_conv2d_tile with T = 8, K = 3; a `_f32` suffix makes the output
-  // f32 (the score map); k_deform_sum_t8, k_sddh_sf_t16 likewise.
+  // The module of one kernel instance: header, prelude, helpers it uses, its section, and the entry point
+  // (unless the section carries `//@entry` and supplies its own `@compute` entry point).
+  // Instances: k_conv2d_t8_k3 = section k_conv2d_tile with T = 8, K = 3; `_r0`/`_r1` sets $R; `_s0`/`_s1`
+  // sets $S; `_f32` sets $O = f32 (the score map).
   std::string module_source(const std::string& name, size_t* bindings) const {
-    std::string base = name, out_type = "real", T = "4", K = "1";
+    std::string base = name, out_type = "real", T = "4", K = "1", R = "0", S = "0";
     if (base.size() > 4 && base.compare(base.size() - 4, 4, "_f32") == 0) {
       base.resize(base.size() - 4);
       out_type = "f32";
+    }
+    if (!source_.kernels.count(base) && base.size() > 3 &&
+        (base.compare(base.size() - 3, 3, "_r0") == 0 || base.compare(base.size() - 3, 3, "_r1") == 0)) {
+      R = base.substr(base.size() - 1);
+      base.resize(base.size() - 3);
+    }
+    if (!source_.kernels.count(base) && base.size() > 3 &&
+        (base.compare(base.size() - 3, 3, "_s0") == 0 || base.compare(base.size() - 3, 3, "_s1") == 0)) {
+      S = base.substr(base.size() - 1);
+      base.resize(base.size() - 3);
     }
     if (!source_.kernels.count(base)) {
       const size_t t = base.rfind("_t");
@@ -569,10 +631,14 @@ class Context {
     body = replace_all(body, "$T", T);
     body = replace_all(body, "$K", K);
     body = replace_all(body, "$O", out_type);
+    body = replace_all(body, "$R", R);
+    body = replace_all(body, "$S", S);
+    const bool has_entry = body.find("//@entry\n") != std::string::npos;
     std::string header = fp16_ ? "enable f16;\nalias real = f16;\n"
                                  "fn mac(a: vec4<f32>, w: vec4<f32>, v: vec4<f32>) -> vec4<f32> { return fma(w, v, a); }\n"
                                : "alias real = f32;\n"
                                  "fn mac(a: vec4<f32>, w: vec4<f32>, v: vec4<f32>) -> vec4<f32> { return a + w * v; }\n";
+    if (has_entry) return header + source_.prelude + helpers + body;
     return header + source_.prelude + helpers + body +
            "\n@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wg: vec3u, "
            "@builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {\n"
@@ -612,7 +678,14 @@ class Context {
     WGPUFuture future;
     std::shared_ptr<std::string> message;
   };
+  struct ProfEntry {
+    int calls = 0;
+    double us = 0;
+  };
 
+  int profile_ = 0;
+  WGPUBuffer sync_buf_ = nullptr;
+  std::map<std::string, ProfEntry> prof_;
   bool fp16_ = false;
   Source source_;
   WGPUInstance instance_ = nullptr;
@@ -665,8 +738,11 @@ class Selection {
 
   // Per-block offsets of {v `mode` th} (total at [blocks]), for write().
   void scan(int mode, float th) {
-    ctx_->run("k_select_count", blocks_, v_, offsets_.view(), n_, mode, th);
-    ctx_->run("k_select_scan", 1, offsets_.view(), blocks_);
+    if (static_cast<uint32_t>(blocks_) <= kMaxGroupsX)
+      ctx_->run_grid("k_select_count_blk", static_cast<uint32_t>(blocks_), 1, 1, v_, offsets_.view(), n_, mode, th);
+    else
+      ctx_->run("k_select_count", blocks_, v_, offsets_.view(), n_, mode, th);
+    ctx_->run_grid("k_select_scan_wg", 1, 1, 1, offsets_.view(), blocks_);
   }
   // Number of {v `mode` th}; leaves the offsets for write().
   int count(int mode, float th) {
@@ -678,20 +754,48 @@ class Selection {
   // Writes the first `limit` of that set in raster order at element `at` of dst; must follow the matching
   // scan() or count().
   void write(int mode, float th, int limit, const View& dst, int at = 0) {
-    ctx_->run("k_select_write", blocks_, v_, offsets_.view(), dst, n_, mode, th, static_cast<unsigned>(limit), at);
+    if (limit <= 0) return;
+    if (static_cast<uint32_t>(blocks_) <= kMaxGroupsX)
+      ctx_->run_grid("k_select_write_blk", static_cast<uint32_t>(blocks_), 1, 1, v_, offsets_.view(), dst, n_, mode, th,
+                     static_cast<unsigned>(limit), at);
+    else
+      ctx_->run("k_select_write", blocks_, v_, offsets_.view(), dst, n_, mode, th, static_cast<unsigned>(limit), at);
   }
   // Indices of the `best` (<= n) highest values, best first, ties in raster order.
+  // Entire radix selection + compaction runs on the device with zero host round trips.
   void top(int best, const View& dst) {
-    // Radix select for the value of the `best`-th highest, 16 bits of the float bits per pass (each pass
-    // is a round trip to the host).
     const int bins = 65536;
     Buffer<unsigned> hist(ctx_, bins);
+    const uint32_t hgroups = static_cast<uint32_t>((n_ + 1023) / 1024);
+    if (static_cast<uint32_t>(blocks_) <= kMaxGroupsX && hgroups <= kMaxGroupsX) {
+      Buffer<unsigned> state(ctx_, 4);
+      ctx_->run("k_radix_init", 1, state.view(), static_cast<unsigned>(best));
+      for (unsigned shift = 16; ; shift -= 16) {
+        ctx_->run("k_fill_u32", bins, hist.view(), bins, 0u);
+        ctx_->run_grid("k_histogram_dev", hgroups, 1, 1, v_, hist.view(), state.view(), n_, shift);
+        ctx_->run_grid("k_radix_step", 1, 1, 1, hist.view(), state.view(), shift, static_cast<unsigned>(best));
+        if (shift == 0) break;
+      }
+      Buffer<int> unsorted(ctx_, best);
+      ctx_->run_grid("k_select_count_blk_dev", static_cast<uint32_t>(blocks_), 1, 1, v_, offsets_.view(), state.view(),
+                     n_, kGreater);
+      ctx_->run_grid("k_select_scan_wg", 1, 1, 1, offsets_.view(), blocks_);
+      ctx_->run_grid("k_select_write_blk_dev", static_cast<uint32_t>(blocks_), 1, 1, v_, offsets_.view(),
+                     unsorted.view(), state.view(), n_, kGreater);
+      ctx_->run_grid("k_select_count_blk_dev", static_cast<uint32_t>(blocks_), 1, 1, v_, offsets_.view(), state.view(),
+                     n_, kEqual);
+      ctx_->run_grid("k_select_scan_wg", 1, 1, 1, offsets_.view(), blocks_);
+      ctx_->run_grid("k_select_write_blk_dev", static_cast<uint32_t>(blocks_), 1, 1, v_, offsets_.view(),
+                     unsorted.view(), state.view(), n_, kEqual);
+      ctx_->run("k_rank_sort", best, v_, unsorted.view(), dst, best);
+      return;
+    }
     std::vector<unsigned> hv(bins);
     unsigned prefix = 0, mask = 0;
-    int remaining = best;  // how many are still needed from the values matching the prefix
+    int remaining = best;
     for (int shift = 16; shift >= 0; shift -= 16) {
       ctx_->run("k_fill_u32", bins, hist.view(), bins, 0u);
-      ctx_->run("k_histogram", n_, v_, hist.view(), n_, mask, prefix, shift);
+      ctx_->run_grid("k_histogram", hgroups, 1, 1, v_, hist.view(), n_, mask, prefix, shift);
       ctx_->read({hist.read(hv.data(), bins)});
       int bin = bins - 1;
       for (; bin > 0 && static_cast<long long>(hv[bin]) < remaining; --bin) remaining -= static_cast<int>(hv[bin]);
@@ -700,13 +804,16 @@ class Selection {
     }
     float kth;
     std::memcpy(&kth, &prefix, sizeof(kth));
-    // Everything above that value, then the first `remaining` equal to it in raster order.
     const int above = best - remaining;
     Buffer<int> unsorted(ctx_, best);
-    scan(kGreater, kth);
-    write(kGreater, kth, above, unsorted.view(), 0);
-    scan(kEqual, kth);
-    write(kEqual, kth, remaining, unsorted.view(), above);
+    if (above > 0) {
+      scan(kGreater, kth);
+      write(kGreater, kth, above, unsorted.view(), 0);
+    }
+    if (remaining > 0) {
+      scan(kEqual, kth);
+      write(kEqual, kth, remaining, unsorted.view(), above);
+    }
     ctx_->run("k_rank_sort", best, v_, unsorted.view(), dst, best);
   }
 
@@ -832,7 +939,7 @@ class WebGpuOps : public Ops {
     size_t bytes = static_cast<size_t>(stride) * (height - 1) + static_cast<size_t>(width) * channels;
     Buffer<uint8_t> src(ctx_, bytes);
     src.write(data, bytes);
-    ctx_->run("k_image", out->size(), src.view(), out->d(), stride, channels, width, height);
+    ctx_->run("k_image", static_cast<long long>(width) * height, src.view(), out->d(), stride, channels, width, height);
     return out;
   }
 
@@ -867,9 +974,33 @@ class WebGpuOps : public Ops {
       const int t = f32_out ? 4 : std::min(16, tile(cout));
       const auto& parts = x.pyramid->parts;
       auto part = [&](size_t i) { return parts[i < parts.size() ? i : 0]->d(); };
-      ctx_->run(format("k_conv1x1_pyramid_t%d%s", t, f32_out ? "_f32" : "").c_str(),
-                static_cast<long long>((cout + t - 1) / t) * x.h * x.w, part(0), part(1), part(2), part(3),
-                ctx_->param_tiled(weight, t), b, out->d(), x.pyramid_args(), bias ? 1 : 0, cout, act_id(act));
+      const uint32_t gx = static_cast<uint32_t>((x.w + 63) / 64);
+      const uint32_t gy = static_cast<uint32_t>((x.h + 7) / 8);
+      const uint32_t gz = static_cast<uint32_t>((cout + t - 1) / t);
+      if (x.c <= 128 && x.w >= 32 && gx <= kMaxGroupsX && gy <= kMaxGroupsX && gz <= kMaxGroupsX) {
+        ctx_->run_grid(format("k_conv1x1_pyramid_smem_t%d%s", t, f32_out ? "_f32" : "").c_str(), gx, gy, gz,
+                       part(0), part(1), part(2), part(3), ctx_->param_tiled(weight, t), b, out->d(), x.pyramid_args(),
+                       bias ? 1 : 0, cout, act_id(act));
+      } else {
+        ctx_->run(format("k_conv1x1_pyramid_t%d%s", t, f32_out ? "_f32" : "").c_str(),
+                  static_cast<long long>((cout + t - 1) / t) * x.h * x.w, part(0), part(1), part(2), part(3),
+                  ctx_->param_tiled(weight, t), b, out->d(), x.pyramid_args(), bias ? 1 : 0, cout, act_id(act));
+      }
+    } else if (k == 3 && x.w >= 32 && x.h >= 8) {
+      const int t = f32_out ? 4 : std::min(16, tile(cout));
+      const uint32_t gx = static_cast<uint32_t>((x.w + 63) / 64);
+      const uint32_t gy = static_cast<uint32_t>((x.h + 7) / 8);
+      const uint32_t gz = static_cast<uint32_t>((cout + t - 1) / t);
+      ctx_->run_grid(format("k_conv3x3_smem_t%d_r0%s", t, f32_out ? "_f32" : "").c_str(), gx, gy, gz, x.d(),
+                     ctx_->param_tiled(weight, t), b, out->d(), bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act));
+    } else if (k == 1 && static_cast<long long>(x.h) * x.w >= 512 &&
+               static_cast<uint64_t>((static_cast<long long>(x.h) * x.w + 511) / 512) <= kMaxGroupsX) {
+      const int hw = x.h * x.w;
+      const int t = f32_out ? 4 : std::min(16, tile(cout));
+      const uint32_t gx = static_cast<uint32_t>((hw + 511) / 512);
+      const uint32_t gy = static_cast<uint32_t>((cout + t - 1) / t);
+      ctx_->run_grid(format("k_conv1x1_smem_t%d%s", t, f32_out ? "_f32" : "").c_str(), gx, gy, 1, x.d(),
+                     ctx_->param_tiled(weight, t), b, out->d(), bias ? 1 : 0, cin, cout, hw, act_id(act));
     } else if (k == 1 || k == 3 || k == 5) {
       const int t = f32_out ? 4 : tile(cout);
       const long long threads = static_cast<long long>((cout + t - 1) / t) * x.h * x.w;
@@ -881,6 +1012,25 @@ class WebGpuOps : public Ops {
                 act_id(act));
     }
     return out;
+  }
+
+  TensorPtr conv2d_reflect(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
+    const GpuTensor& x = dev(xp);
+    const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2];
+    if (k == 3 && weight.shape[3] == 3 && cin == x.c && x.h >= 2 && x.w >= 2) {
+      real_only(x);
+      const bool f32_out = ctx_->fp16() && act == Act::Sigmoid && cout <= 4;
+      GpuPtr out = make(cout, x.h, x.w, ctx_->fp16() && !f32_out);
+      const View b = ctx_->param(bias ? *bias : weight);
+      const int t = f32_out ? 4 : std::min(16, tile(cout));
+      const uint32_t gx = static_cast<uint32_t>((x.w + 63) / 64);
+      const uint32_t gy = static_cast<uint32_t>((x.h + 7) / 8);
+      const uint32_t gz = static_cast<uint32_t>((cout + t - 1) / t);
+      ctx_->run_grid(format("k_conv3x3_smem_t%d_r1%s", t, f32_out ? "_f32" : "").c_str(), gx, gy, gz, x.d(),
+                     ctx_->param_tiled(weight, t), b, out->d(), bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act));
+      return out;
+    }
+    return Ops::conv2d_reflect(xp, weight, bias, act);
   }
 
   TensorPtr deform_conv2d(const TensorPtr& xp, const Param& offset_weight, const Param& offset_bias,
@@ -895,9 +1045,16 @@ class WebGpuOps : public Ops {
     Buffer<uint8_t> col(ctx_, static_cast<size_t>(count(static_cast<long long>(cin) * 9 * hw)) * elem());
     ctx_->run("k_deform_sample", 9LL * hw, x.d(), dev(offset).d(), col.view(), cin, h, w, max_offset);
     GpuPtr out = make(cout, h, w);
-    const int t = tile(cout);
-    ctx_->run(format("k_deform_sum_t%d", t).c_str(), static_cast<long long>((cout + t - 1) / t) * hw, col.view(),
-              ctx_->param_tiled(weight, t), ctx_->param(bias), out->d(), cin * 9, cout, hw, act_id(act));
+    const int t = std::min(16, tile(cout));
+    if (hw >= 512 && static_cast<uint32_t>((hw + 511) / 512) <= kMaxGroupsX) {
+      const uint32_t gx = static_cast<uint32_t>((hw + 511) / 512);
+      const uint32_t gy = static_cast<uint32_t>((cout + t - 1) / t);
+      ctx_->run_grid(format("k_conv1x1_smem_t%d", t).c_str(), gx, gy, 1, col.view(), ctx_->param_tiled(weight, t),
+                     ctx_->param(bias), out->d(), 1, cin * 9, cout, hw, act_id(act));
+    } else {
+      ctx_->run(format("k_deform_sum_t%d", t).c_str(), static_cast<long long>((cout + t - 1) / t) * hw, col.view(),
+                ctx_->param_tiled(weight, t), ctx_->param(bias), out->d(), cin * 9, cout, hw, act_id(act));
+    }
     return out;
   }
 
@@ -996,10 +1153,11 @@ class WebGpuOps : public Ops {
     // Non-maximum suppression (simple_nms from SuperGlue, two refinement rounds).
     Buffer<float> nms(ctx_, n);
     {
-      Buffer<float> tmp(ctx_, n), mask(ctx_, n), pooled_mask(ctx_, n), supp(ctx_, n), pooled_supp(ctx_, n);
+      Buffer<float> mask(ctx_, n), pooled_mask(ctx_, n), supp(ctx_, n), pooled_supp(ctx_, n);
+      const uint32_t mgx = static_cast<uint32_t>((w + 31) / 32);
+      const uint32_t mgy = static_cast<uint32_t>((h + 7) / 8);
       auto max_filter = [&](const View& src, const View& dst) {
-        ctx_->run("k_max_filter", n, src, tmp.view(), w, h, kRadius, 0);
-        ctx_->run("k_max_filter", n, tmp.view(), dst, w, h, kRadius, 1);
+        ctx_->run_grid("k_max_filter_2d", mgx, mgy, 1, src, dst, w, h, kRadius);
       };
       max_filter(s, pooled_supp.view());
       ctx_->run("k_nms_init", n, s, pooled_supp.view(), mask.view(), n);
@@ -1050,6 +1208,13 @@ class WebGpuOps : public Ops {
     const GpuTensor& x = dev(xp);
     real_only(x);
     GpuPtr out = make(x.c, x.h, x.w);
+    if (x.c <= 4) {
+      float m[4] = {0, 0, 0, 0}, s[4] = {1, 1, 1, 1};
+      for (int c = 0; c < x.c; ++c) m[c] = mean[c], s[c] = std[c];
+      ctx_->run("k_normalize_u", out->size(), x.d(), out->d(), x.c, x.h * x.w, m[0], m[1], m[2], m[3], s[0], s[1], s[2],
+                s[3]);
+      return out;
+    }
     std::vector<float> ms(2 * static_cast<size_t>(x.c));
     for (int c = 0; c < x.c; ++c) ms[c] = mean[c], ms[x.c + c] = std[c];
     Buffer<float> msb(ctx_, ms.size());
@@ -1084,19 +1249,35 @@ class WebGpuOps : public Ops {
     const View l = lm.d();
 
     // Probabilities: softmax over the whole image (stats: maximum logit, sum of the exponentials).
-    const int blocks = (n + kScanBlock - 1) / kScanBlock;
+    const int blk_size = 1024;
+    const int blocks = (n + blk_size - 1) / blk_size;
     Buffer<float> partial(ctx_, blocks), stats(ctx_, 2), prob(ctx_, n), nms(ctx_, n);
-    ctx_->run("k_softmax_block_max", blocks, l, partial.view(), n);
-    ctx_->run("k_softmax_max", 1, partial.view(), stats.view(), blocks);
-    ctx_->run("k_softmax_block_sum", blocks, l, stats.view(), partial.view(), n);
-    ctx_->run("k_softmax_sum", 1, partial.view(), stats.view(), blocks);
+    if (static_cast<uint32_t>(blocks) <= kMaxGroupsX) {
+      ctx_->run_grid("k_softmax_block_max_blk", static_cast<uint32_t>(blocks), 1, 1, l, partial.view(), n);
+      ctx_->run("k_softmax_max", 1, partial.view(), stats.view(), blocks);
+      ctx_->run_grid("k_softmax_block_sum_blk", static_cast<uint32_t>(blocks), 1, 1, l, stats.view(), partial.view(), n);
+      ctx_->run("k_softmax_sum", 1, partial.view(), stats.view(), blocks);
+    } else {
+      const int sb = (n + kScanBlock - 1) / kScanBlock;
+      Buffer<float> sp(ctx_, sb);
+      ctx_->run("k_softmax_block_max", sb, l, sp.view(), n);
+      ctx_->run("k_softmax_max", 1, sp.view(), stats.view(), sb);
+      ctx_->run("k_softmax_block_sum", sb, l, stats.view(), sp.view(), n);
+      ctx_->run("k_softmax_sum", 1, sp.view(), stats.view(), sb);
+    }
     ctx_->run("k_softmax_prob", n, l, stats.view(), prob.view(), n);
 
     // Non-maximum suppression: keep pixels equal to the maximum of their window.
     {
-      Buffer<float> tmp(ctx_, n), pooled(ctx_, n);
-      ctx_->run("k_max_filter", n, prob.view(), tmp.view(), w, h, r, 0);
-      ctx_->run("k_max_filter", n, tmp.view(), pooled.view(), w, h, r, 1);
+      Buffer<float> pooled(ctx_, n);
+      if (r <= 4) {
+        ctx_->run_grid("k_max_filter_2d", static_cast<uint32_t>((w + 31) / 32), static_cast<uint32_t>((h + 7) / 8), 1,
+                       prob.view(), pooled.view(), w, h, r);
+      } else {
+        Buffer<float> tmp(ctx_, n);
+        ctx_->run("k_max_filter", n, prob.view(), tmp.view(), w, h, r, 0);
+        ctx_->run("k_max_filter", n, tmp.view(), pooled.view(), w, h, r, 1);
+      }
       ctx_->run("k_raco_nms", n, prob.view(), pooled.view(), nms.view(), n);
     }
 
@@ -1141,15 +1322,29 @@ class WebGpuOps : public Ops {
   TensorPtr gray_instance_norm(const TensorPtr& xp) override {
     const GpuTensor& x = dev(xp);
     real_only(x);
-    const int n = x.h * x.w, blocks = (n + kScanBlock - 1) / kScanBlock, blocks2 = (blocks + kScanBlock - 1) / kScanBlock;
+    const int n = x.h * x.w;
     GpuPtr out = make(1, x.h, x.w);
-    Buffer<float> g(ctx_, n), partial(ctx_, blocks), partial2(ctx_, blocks2), stats(ctx_, 2);
+    Buffer<float> g(ctx_, n), stats(ctx_, 2);
     ctx_->run("k_gray", n, x.d(), g.view(), x.c, n);
-    // Two levels of block sums, then one thread for the last few hundred.
-    for (int mode = 0; mode < 2; ++mode) {
-      ctx_->run("k_moments_block", blocks, g.view(), stats.view(), partial.view(), n, mode);
-      ctx_->run("k_moments_block", blocks2, partial.view(), stats.view(), partial2.view(), blocks, 0);
-      ctx_->run("k_moments_total", 1, partial2.view(), stats.view(), blocks2, mode);
+    const int blocks = (n + 1023) / 1024;
+    if (static_cast<uint32_t>(blocks) <= kMaxGroupsX) {
+      const int blocks2 = (blocks + 1023) / 1024;
+      Buffer<float> partial(ctx_, blocks), partial2(ctx_, blocks2);
+      for (int mode = 0; mode < 2; ++mode) {
+        ctx_->run_grid("k_moments_block_blk", static_cast<uint32_t>(blocks), 1, 1, g.view(), stats.view(),
+                       partial.view(), n, mode);
+        ctx_->run_grid("k_moments_block_blk", static_cast<uint32_t>(blocks2), 1, 1, partial.view(), stats.view(),
+                       partial2.view(), blocks, 0);
+        ctx_->run("k_moments_total", 1, partial2.view(), stats.view(), blocks2, mode);
+      }
+    } else {
+      const int sb = (n + kScanBlock - 1) / kScanBlock, sb2 = (sb + kScanBlock - 1) / kScanBlock;
+      Buffer<float> partial(ctx_, sb), partial2(ctx_, sb2);
+      for (int mode = 0; mode < 2; ++mode) {
+        ctx_->run("k_moments_block", sb, g.view(), stats.view(), partial.view(), n, mode);
+        ctx_->run("k_moments_block", sb2, partial.view(), stats.view(), partial2.view(), sb, 0);
+        ctx_->run("k_moments_total", 1, partial2.view(), stats.view(), sb2, mode);
+      }
     }
     ctx_->run("k_instance_norm", n, g.view(), stats.view(), out->d(), n);
     return out;
@@ -1160,11 +1355,19 @@ class WebGpuOps : public Ops {
     const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2];
     if (cin != x.c || weight.shape[3] != k || k != 3) throw std::runtime_error("conv2d_stride2: shape mismatch");
     real_only(x);
-    const int oh = (x.h + 1) / 2, ow = (x.w + 1) / 2, t = tile(cout);
+    const int oh = (x.h + 1) / 2, ow = (x.w + 1) / 2, t = std::min(16, tile(cout));
     GpuPtr out = make(cout, oh, ow);
     const View b = ctx_->param(bias ? *bias : weight);
-    ctx_->run(format("k_conv2d_s2_t%d_k3", t).c_str(), static_cast<long long>((cout + t - 1) / t) * oh * ow, x.d(),
-              ctx_->param_tiled(weight, t), b, out->d(), bias ? 1 : 0, cin, cout, x.h, x.w, oh, ow, act_id(act));
+    if (oh >= 8 && ow >= 8) {
+      const uint32_t gx = static_cast<uint32_t>((ow + 15) / 16);
+      const uint32_t gy = static_cast<uint32_t>((oh + 15) / 16);
+      const uint32_t gz = static_cast<uint32_t>((cout + t - 1) / t);
+      ctx_->run_grid(format("k_conv3x3_s2_smem_t%d", t).c_str(), gx, gy, gz, x.d(), ctx_->param_tiled(weight, t), b,
+                     out->d(), bias ? 1 : 0, cin, cout, x.h, x.w, oh, ow, act_id(act));
+    } else {
+      ctx_->run(format("k_conv2d_s2_t%d_k3", t).c_str(), static_cast<long long>((cout + t - 1) / t) * oh * ow, x.d(),
+                ctx_->param_tiled(weight, t), b, out->d(), bias ? 1 : 0, cin, cout, x.h, x.w, oh, ow, act_id(act));
+    }
     return out;
   }
 
@@ -1191,9 +1394,16 @@ class WebGpuOps : public Ops {
     Buffer<float> heat(ctx_, n), score(ctx_, n);
     ctx_->run("k_xfeat_heat", h8 * w8, lg.d(), heat.view(), h8, w8);
     {
-      Buffer<float> tmp(ctx_, n), pooled(ctx_, n);
-      ctx_->run("k_max_filter", n, heat.view(), tmp.view(), W, H, params.window / 2, 0);
-      ctx_->run("k_max_filter", n, tmp.view(), pooled.view(), W, H, params.window / 2, 1);
+      Buffer<float> pooled(ctx_, n);
+      const int r = params.window / 2;
+      if (r <= 4) {
+        ctx_->run_grid("k_max_filter_2d", static_cast<uint32_t>((W + 31) / 32), static_cast<uint32_t>((H + 7) / 8), 1,
+                       heat.view(), pooled.view(), W, H, r);
+      } else {
+        Buffer<float> tmp(ctx_, n);
+        ctx_->run("k_max_filter", n, heat.view(), tmp.view(), W, H, r, 0);
+        ctx_->run("k_max_filter", n, tmp.view(), pooled.view(), W, H, r, 1);
+      }
       ctx_->run("k_xfeat_score", n, heat.view(), pooled.view(), rel.d(), score.view(), H, W, params.threshold);
     }
     Selection select(ctx_, score.view(), n);
@@ -1205,7 +1415,7 @@ class WebGpuOps : public Ops {
     Buffer<float> desc(ctx_, nk * dim), s(ctx_, nk);
     ctx_->run("k_xfeat_describe", static_cast<long long>(kept) * dim, f.d(), score.view(), idx.view(), desc.view(),
               s.view(), pix.view(), dim, h8, w8, kept);
-    ctx_->run("k_normalize_rows", kept, desc.view(), kept, dim);
+    ctx_->run_grid("k_normalize_rows_wg", static_cast<uint32_t>((kept + 7) / 8), 1, 1, desc.view(), kept, dim);
     out->pix.resize(2 * nk);
     out->score.resize(nk);
     out->desc.resize(nk * dim);
@@ -1222,10 +1432,27 @@ class WebGpuOps : public Ops {
       throw std::runtime_error("describe: shape mismatch");
     const float max_offset = static_cast<float>(std::max(h, w)) / 4.0f;
     desc->assign(static_cast<size_t>(total) * dim, 0.0f);
+    if (total == 0) return;
     // On a normalized pyramid the head normalizes only the pixels it reads.
     const bool lazy = f.pyramid && f.pyramid->normalized && c <= 128;  // kMaxPyramidC in kernels.wgsl
     const PyramidArgs args = lazy ? f.pyramid_args() : PyramidArgs();
+    const bool p4x32 = lazy && f.pyramid->parts.size() == 4 && args.c[0] == 32 && args.c[1] == 32 && args.c[2] == 32 &&
+                       args.c[3] == 32;
+    const bool use_hwc = p4x32 && total > 4096;
     auto part = [&](size_t i) { return f.pyramid->parts[i < f.pyramid->parts.size() ? i : 0]->d(); };
+
+    std::unique_ptr<Buffer<uint8_t>> hwc[4];
+    if (use_hwc) {
+      for (int pi = 0; pi < 4; ++pi) {
+        const GpuTensor& pt = *f.pyramid->parts[pi];
+        const int hw = pt.h * pt.w;
+        hwc[pi] = std::make_unique<Buffer<uint8_t>>(ctx_, static_cast<size_t>(pt.size()) * elem());
+        const uint64_t sb = (static_cast<uint64_t>(hw) + 31) / 32;
+        const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(sb, kMaxGroupsX));
+        const uint32_t gy = static_cast<uint32_t>((sb + gx - 1) / gx);
+        ctx_->run_grid("k_chw_to_hwc", gx, gy, 1, pt.d(), hwc[pi]->view(), pt.c, hw);
+      }
+    }
 
     // In chunks, so the per-keypoint work buffers (M*C floats each) stay small for any keypoint count.
     const int chunk = 8192;
@@ -1238,9 +1465,17 @@ class WebGpuOps : public Ops {
       xy.write(kpts.xy_norm.data() + 2 * static_cast<size_t>(begin), xy.size());
       if (lazy) {
         Buffer<float> patches(ctx_, static_cast<size_t>(n) * K * K * c);
-        ctx_->run("k_sddh_patch_pyramid", n * K * K, part(0), part(1), part(2), part(3), xy.view(), patches.view(), args,
-                  h, w, n, K);
-        ctx_->run("k_sddh_offset0_patch", n * 2 * M, patches.view(), xy.view(), ctx_->param_f32(*p.offset0_w),
+        if (use_hwc) {
+          ctx_->run_grid("k_sddh_patch_pyramid_hwc32", static_cast<uint32_t>((n * K * K + 7) / 8), 1, 1, hwc[0]->view(),
+                         hwc[1]->view(), hwc[2]->view(), hwc[3]->view(), xy.view(), patches.view(), args, h, w, n, K);
+        } else if (p4x32) {
+          ctx_->run_grid("k_sddh_patch_pyramid_chw32", static_cast<uint32_t>((n * K * K + 7) / 8), 1, 1, part(0),
+                         part(1), part(2), part(3), xy.view(), patches.view(), args, h, w, n, K);
+        } else {
+          ctx_->run("k_sddh_patch_pyramid", n * K * K, part(0), part(1), part(2), part(3), xy.view(), patches.view(),
+                    args, h, w, n, K);
+        }
+        ctx_->run("k_sddh_offset0_patch_t", n * 2 * M, patches.view(), xy.view(), ctx_->param_tiled(*p.offset0_w, 1, true),
                   ctx_->param_f32(*p.offset0_b), o0.view(), c, h, w, n, K, 2 * M);
       } else {
         ctx_->run("k_sddh_offset0", n * 2 * M, f.d(), xy.view(), ctx_->param_f32(*p.offset0_w),
@@ -1248,18 +1483,24 @@ class WebGpuOps : public Ops {
       }
       ctx_->run("k_sddh_offset1", n * 2 * M, o0.view(), ctx_->param_f32(*p.offset1_w), ctx_->param_f32(*p.offset1_b),
                 o1.view(), n, 2 * M, max_offset);
-      if (lazy)
+      if (use_hwc) {
+        ctx_->run_grid("k_sddh_sample_pyramid_hwc32", static_cast<uint32_t>((n * M + 7) / 8), 1, 1, hwc[0]->view(),
+                       hwc[1]->view(), hwc[2]->view(), hwc[3]->view(), xy.view(), o1.view(), sampled.view(), args, h, w,
+                       n, M);
+      } else if (p4x32) {
+        ctx_->run_grid("k_sddh_sample_pyramid_chw32", static_cast<uint32_t>((n * M + 7) / 8), 1, 1, part(0), part(1),
+                       part(2), part(3), xy.view(), o1.view(), sampled.view(), args, h, w, n, M);
+      } else if (lazy) {
         ctx_->run("k_sddh_sample_pyramid", n * M, part(0), part(1), part(2), part(3), xy.view(), o1.view(),
                   sampled.view(), args, h, w, n, M);
-      else
+      } else {
         ctx_->run("k_sddh_sample", n * M, f.d(), xy.view(), o1.view(), sampled.view(), c, h, w, n, M);
-      ctx_->run("k_sddh_sf_t16", static_cast<long long>(n) * M * ((c + 15) / 16), sampled.view(),
-                ctx_->param_tiled(*p.sf_w, 16, true), feat.view(), count(samples), c);
-      if (dim % 16 == 0)
-        ctx_->run("k_sddh_aggregate_t16", n * (dim / 16), feat.view(), ctx_->param_f32(*p.agg_w), d.view(), n, M * c, dim);
-      else
-        ctx_->run("k_sddh_aggregate", n * dim, feat.view(), ctx_->param_f32(*p.agg_w), d.view(), n, M * c, dim);
-      ctx_->run("k_normalize_rows", n, d.view(), n, dim);
+      }
+      ctx_->run_grid("k_sddh_gemm_s1", static_cast<uint32_t>((c + 31) / 32), static_cast<uint32_t>((n * M + 31) / 32),
+                     1, sampled.view(), ctx_->param_tiled(*p.sf_w, 1, true), feat.view(), n * M, c, c);
+      ctx_->run_grid("k_sddh_gemm_s0", static_cast<uint32_t>((dim + 31) / 32), static_cast<uint32_t>((n + 31) / 32), 1,
+                     feat.view(), ctx_->param_f32(*p.agg_w), d.view(), n, dim, M * c);
+      ctx_->run_grid("k_normalize_rows_wg", static_cast<uint32_t>((n + 7) / 8), 1, 1, d.view(), n, dim);
       ctx_->read({d.read(desc->data() + static_cast<size_t>(begin) * dim, d.size())});
     }
   }

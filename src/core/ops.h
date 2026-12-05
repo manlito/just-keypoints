@@ -111,6 +111,11 @@ class Ops {
   virtual TensorPtr normalize(const TensorPtr& x, const float* mean, const float* std);
   // Mirrors p pixels on every side without repeating the border pixel (PyTorch "reflect").
   virtual TensorPtr pad_reflect(const TensorPtr& x, int p);
+  // Stride 1, reflect padding (p = k / 2). Default runs pad_reflect + conv2d + crop.
+  virtual TensorPtr conv2d_reflect(const TensorPtr& x, const Param& weight, const Param* bias, Act act) {
+    const int p = weight.shape[2] / 2;
+    return crop(conv2d(pad_reflect(x, p), weight, bias, act), p, p, x->w, x->h);
+  }
   // RaCo keypoints from 1xHxW logits: softmax over the image, NMS, top-k (ties in raster order), subpixel
   // refinement. ranker_map (1xHxW) and cholesky_raw (3xHxW, before softplus) may be null; when given they
   // are sampled at the keypoints, with softplus applied to the first and third Cholesky channel.

@@ -14,6 +14,9 @@
 // The score map (the sigmoid output), keypoint selection and the descriptor head's own buffers and
 // weights are float in both modes.
 #include <metal_stdlib>
+#ifdef JKP_SIMDGROUP_MATRIX
+#include <metal_simdgroup_matrix>
+#endif
 using namespace metal;
 
 #pragma METAL fp contract(off)
@@ -61,6 +64,9 @@ inline float activate(float v, int act) {
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (hi < v ? hi : v); }
 
+// Mirror padding helper (PyTorch "reflect"): mirrors without repeating the border pixel.
+inline int mirror(int i, int n) { return i < 0 ? -i : (i >= n ? 2 * (n - 1) - i : i); }
+
 // Bilinear sample with zeros outside the map (PyTorch grid_sample, padding_mode = zeros).
 inline void bilinear_setup(float x, float y, int w, int h, thread int* idx, thread float* wt) {
   float x0f = precise::floor(x), y0f = precise::floor(y);
@@ -84,14 +90,24 @@ inline float bilinear_apply(device const P* plane, thread const int* idx, thread
 // Dense kernels. One thread per output element unless noted.
 // ---------------------------------------------------------------------------------------------
 
+// One thread per pixel (writes all 3 CHW planes, reading RGB once instead of 3 times).
 kernel void k_image(device const uchar* src [[buffer(0)]], constant int& stride [[buffer(1)]],
                     constant int& channels [[buffer(2)]], constant int& w [[buffer(3)]], constant int& h [[buffer(4)]],
                     device real* dst [[buffer(5)]], uint gid [[thread_position_in_grid]]) {
-  int i = int(gid), hw = h * w;
-  if (i >= 3 * hw) return;
-  int c = i / hw, y = (i % hw) / w, x = i % w;
-  int src_c = channels == 1 ? 0 : c;
-  dst[i] = real(float(src[size_t(y) * stride + x * channels + src_c]) / 255.0f);
+  const int i = int(gid), hw = h * w;
+  if (i >= hw) return;
+  const int y = i / w, x = i % w;
+  device const uchar* p = src + size_t(y) * stride + x * channels;
+  if (channels == 1) {
+    const real v = real(float(p[0]) / 255.0f);
+    dst[i] = v;
+    dst[size_t(hw) + i] = v;
+    dst[size_t(2) * hw + i] = v;
+  } else {
+    dst[i] = real(float(p[0]) / 255.0f);
+    dst[size_t(hw) + i] = real(float(p[1]) / 255.0f);
+    dst[size_t(2) * hw + i] = real(float(p[2]) / 255.0f);
+  }
 }
 
 kernel void k_pad_replicate(device const real* src [[buffer(0)]], constant int& c [[buffer(1)]],
@@ -207,6 +223,1095 @@ JKP_CONV_TILE("k_conv2d_t4_k1_f32", 4, 1, float)  // the score map
 JKP_CONV_TILE("k_conv2d_t4_k3_f32", 4, 3, float)
 #endif
 
+// 2D threadgroup-memory tiled 3x3 convolution (zero-pad or reflect-pad).
+// Threadgroup: (32, 4) = 128 threads; spatial tile: 32x8 (2 vertical pixels/thread: (tx, 2*ty) and (tx, 2*ty+1)).
+// kIcTile = 8 cuts threadgroup barriers in half while keeping threadgroup memory ~13 KB (FP32) / ~7.7 KB (FP16).
+// Preserves exact (ic, ky, kx) accumulation order.
+template <int T, bool Reflect, typename O>
+kernel void k_conv3x3_smem(device const real* x [[buffer(0)]], constant real4* weight [[buffer(1)]],
+                           constant real* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                           constant int& cin [[buffer(4)]], constant int& cout [[buffer(5)]],
+                           constant int& h [[buffer(6)]], constant int& w [[buffer(7)]],
+                           constant int& act [[buffer(8)]], device O* out [[buffer(9)]],
+                           uint3 tg_id [[threadgroup_position_in_grid]], uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int kTileW = 32, kTileH = 8, kInW = kTileW + 2, kInH = kTileH + 2, kInSz = kInW * kInH;  // 34 * 10 = 340
+  constexpr int kIcTile = 8, kT4 = T / 4;
+  threadgroup real s_in[kIcTile][kInH][kInW];
+  threadgroup float4 s_w[kIcTile][9][kT4];
+
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int ob = int(tg_id.z), oc0 = ob * T;
+  const int blocks = (cout + T - 1) / T;
+  const int bx0 = int(tg_id.x) * kTileW, by0 = int(tg_id.y) * kTileH;
+  const size_t hw = size_t(h) * w;
+
+  // Precompute the 3 (ceil(340 / 128)) spatial input offsets once outside the ic loop.
+  int l_off[3];
+  bool l_ok[3];
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int idx = tid + k * 128;
+    if (idx < kInSz) {
+      const int ly = idx / kInW, lx = idx - ly * kInW;
+      const int ry = by0 + ly - 1, rx = bx0 + lx - 1;
+      if (Reflect) {
+        l_off[k] = mirror(ry, h) * w + mirror(rx, w);
+        l_ok[k] = true;
+      } else {
+        const bool ok = ry >= 0 && ry < h && rx >= 0 && rx < w;
+        l_ok[k] = ok;
+        l_off[k] = ok ? (ry * w + rx) : 0;
+      }
+    } else {
+      l_off[k] = 0;
+      l_ok[k] = false;
+    }
+  }
+
+  float4 acc0[kT4], acc1[kT4];
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    const float bv = (has_bias && oc0 + t < cout) ? float(bias[oc0 + t]) : 0.0f;
+    acc0[t / 4][t % 4] = bv;
+    acc1[t / 4][t % 4] = bv;
+  }
+
+  for (int ic0 = 0; ic0 < cin; ic0 += kIcTile) {
+    const int ic_cnt = min(kIcTile, cin - ic0);
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      device const real* plane = x + size_t(ic0 + ic) * hw;
+      threadgroup real* dst = &s_in[ic][0][0];
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const int idx = tid + k * 128;
+        if (idx < kInSz) dst[idx] = l_ok[k] ? plane[l_off[k]] : real(0.0f);
+      }
+    }
+    const int total_w = ic_cnt * 9 * kT4;
+    for (int idx = tid; idx < total_w; idx += 128) {
+      const int q = idx % kT4, tmp = idx / kT4, tap = tmp % 9, ic = tmp / 9;
+      s_w[ic][tap][q] = float4(weight[((size_t(ic0 + ic) * 9 + tap) * blocks + ob) * kT4 + q]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      float u_cur0 = float(s_in[ic][2 * ty][tx]);
+      float u_cur1 = float(s_in[ic][2 * ty][tx + 1]);
+      float u_cur2 = float(s_in[ic][2 * ty][tx + 2]);
+#pragma unroll
+      for (int ky = 0; ky < 3; ++ky) {
+        const float u_nxt0 = float(s_in[ic][2 * ty + ky + 1][tx]);
+        const float u_nxt1 = float(s_in[ic][2 * ty + ky + 1][tx + 1]);
+        const float u_nxt2 = float(s_in[ic][2 * ty + ky + 1][tx + 2]);
+        {
+          const float4 u0 = float4(u_cur0), u1 = float4(u_nxt0);
+          threadgroup const float4* wp = s_w[ic][ky * 3 + 0];
+#pragma unroll
+          for (int q = 0; q < kT4; ++q) {
+            const float4 wt = wp[q];
+            JKP_MAC(acc0[q], wt, u0);
+            JKP_MAC(acc1[q], wt, u1);
+          }
+        }
+        {
+          const float4 u0 = float4(u_cur1), u1 = float4(u_nxt1);
+          threadgroup const float4* wp = s_w[ic][ky * 3 + 1];
+#pragma unroll
+          for (int q = 0; q < kT4; ++q) {
+            const float4 wt = wp[q];
+            JKP_MAC(acc0[q], wt, u0);
+            JKP_MAC(acc1[q], wt, u1);
+          }
+        }
+        {
+          const float4 u0 = float4(u_cur2), u1 = float4(u_nxt2);
+          threadgroup const float4* wp = s_w[ic][ky * 3 + 2];
+#pragma unroll
+          for (int q = 0; q < kT4; ++q) {
+            const float4 wt = wp[q];
+            JKP_MAC(acc0[q], wt, u0);
+            JKP_MAC(acc1[q], wt, u1);
+          }
+        }
+        u_cur0 = u_nxt0;
+        u_cur1 = u_nxt1;
+        u_cur2 = u_nxt2;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int xo = bx0 + tx;
+  const int y0 = by0 + 2 * ty, y1 = y0 + 1;
+  if (xo < w) {
+    if (y0 < h) {
+      const size_t pix = size_t(y0) * w + xo;
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = O(activate(acc0[t / 4][t % 4], act));
+    }
+    if (y1 < h) {
+      const size_t pix = size_t(y1) * w + xo;
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = O(activate(acc1[t / 4][t % 4], act));
+    }
+  }
+}
+
+#define JKP_CONV3X3_SMEM(NAME, T, REFLECT, O)                                                               \
+  template [[host_name(NAME)]] kernel void k_conv3x3_smem<T, REFLECT, O>(                                   \
+      device const real*, constant real4*, constant real*, constant int&, constant int&, constant int&,     \
+      constant int&, constant int&, constant int&, device O*, uint3, uint3);
+JKP_CONV3X3_SMEM("k_conv3x3_smem_t4", 4, false, real)
+JKP_CONV3X3_SMEM("k_conv3x3_smem_t8", 8, false, real)
+JKP_CONV3X3_SMEM("k_conv3x3_smem_t12", 12, false, real)
+JKP_CONV3X3_SMEM("k_conv3x3_smem_t16", 16, false, real)
+JKP_CONV3X3_SMEM("k_conv3x3_smem_r_t4", 4, true, real)
+JKP_CONV3X3_SMEM("k_conv3x3_smem_r_t8", 8, true, real)
+JKP_CONV3X3_SMEM("k_conv3x3_smem_r_t12", 12, true, real)
+JKP_CONV3X3_SMEM("k_conv3x3_smem_r_t16", 16, true, real)
+#ifdef JKP_FP16
+JKP_CONV3X3_SMEM("k_conv3x3_smem_t4_f32", 4, false, float)
+#endif
+
+// 4-pixel-per-thread 64x8 threadgroup-memory 3x3 conv (T=8 -> 32 accumulators) for compute-heavy
+// FP32 layers (cin >= 32, cout >= 32, e.g. RaCo covariance head). 4x weight reuse per thread.
+template <int T, bool Reflect>
+kernel void k_conv3x3_smem4(device const real* x [[buffer(0)]], constant real4* weight [[buffer(1)]],
+                            constant real* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                            constant int& cin [[buffer(4)]], constant int& cout [[buffer(5)]],
+                            constant int& h [[buffer(6)]], constant int& w [[buffer(7)]],
+                            constant int& act [[buffer(8)]], device real* out [[buffer(9)]],
+                            uint3 tg_id [[threadgroup_position_in_grid]], uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int kTileW = 64, kTileH = 8, kInW = kTileW + 2, kInH = kTileH + 2, kInSz = kInW * kInH;  // 66 * 10 = 660
+  constexpr int kIcTile = 4, kT4 = T / 4;
+  threadgroup real s_in[kIcTile][kInH][kInW];
+  threadgroup float4 s_w[kIcTile][9][kT4];
+
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int ob = int(tg_id.z), oc0 = ob * T;
+  const int blocks = (cout + T - 1) / T;
+  const int bx0 = int(tg_id.x) * kTileW, by0 = int(tg_id.y) * kTileH;
+  const size_t hw = size_t(h) * w;
+
+  int l_off[6];
+  bool l_ok[6];
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const int idx = tid + k * 128;
+    if (idx < kInSz) {
+      const int ly = idx / kInW, lx = idx - ly * kInW;
+      const int ry = by0 + ly - 1, rx = bx0 + lx - 1;
+      if (Reflect) {
+        l_off[k] = mirror(ry, h) * w + mirror(rx, w);
+        l_ok[k] = true;
+      } else {
+        const bool ok = ry >= 0 && ry < h && rx >= 0 && rx < w;
+        l_ok[k] = ok;
+        l_off[k] = ok ? (ry * w + rx) : 0;
+      }
+    } else {
+      l_off[k] = 0;
+      l_ok[k] = false;
+    }
+  }
+
+  float4 acc00[kT4], acc01[kT4], acc10[kT4], acc11[kT4];
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    const float bv = (has_bias && oc0 + t < cout) ? float(bias[oc0 + t]) : 0.0f;
+    acc00[t / 4][t % 4] = bv;
+    acc01[t / 4][t % 4] = bv;
+    acc10[t / 4][t % 4] = bv;
+    acc11[t / 4][t % 4] = bv;
+  }
+
+  for (int ic0 = 0; ic0 < cin; ic0 += kIcTile) {
+    const int ic_cnt = min(kIcTile, cin - ic0);
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      device const real* plane = x + size_t(ic0 + ic) * hw;
+      threadgroup real* dst = &s_in[ic][0][0];
+#pragma unroll
+      for (int k = 0; k < 6; ++k) {
+        const int idx = tid + k * 128;
+        if (idx < kInSz) dst[idx] = l_ok[k] ? plane[l_off[k]] : real(0.0f);
+      }
+    }
+    const int total_w = ic_cnt * 9 * kT4;
+    for (int idx = tid; idx < total_w; idx += 128) {
+      const int q = idx % kT4, tmp = idx / kT4, tap = tmp % 9, ic = tmp / 9;
+      s_w[ic][tap][q] = float4(weight[((size_t(ic0 + ic) * 9 + tap) * blocks + ob) * kT4 + q]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+#pragma unroll
+      for (int ky = 0; ky < 3; ++ky) {
+#pragma unroll
+        for (int kx = 0; kx < 3; ++kx) {
+          const float4 u0 = float4(float(s_in[ic][2 * ty + ky][tx + kx]));
+          const float4 v0 = float4(float(s_in[ic][2 * ty + ky][tx + 32 + kx]));
+          const float4 u1 = float4(float(s_in[ic][2 * ty + 1 + ky][tx + kx]));
+          const float4 v1 = float4(float(s_in[ic][2 * ty + 1 + ky][tx + 32 + kx]));
+          threadgroup const float4* wp = s_w[ic][ky * 3 + kx];
+#pragma unroll
+          for (int q = 0; q < kT4; ++q) {
+            const float4 wt = wp[q];
+            JKP_MAC(acc00[q], wt, u0);
+            JKP_MAC(acc01[q], wt, v0);
+            JKP_MAC(acc10[q], wt, u1);
+            JKP_MAC(acc11[q], wt, v1);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int x0 = bx0 + tx, x1 = x0 + 32;
+  const int y0 = by0 + 2 * ty, y1 = y0 + 1;
+  if (y0 < h) {
+    if (x0 < w) {
+      const size_t pix = size_t(y0) * w + x0;
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc00[t / 4][t % 4], act));
+    }
+    if (x1 < w) {
+      const size_t pix = size_t(y0) * w + x1;
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc01[t / 4][t % 4], act));
+    }
+  }
+  if (y1 < h) {
+    if (x0 < w) {
+      const size_t pix = size_t(y1) * w + x0;
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc10[t / 4][t % 4], act));
+    }
+    if (x1 < w) {
+      const size_t pix = size_t(y1) * w + x1;
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc11[t / 4][t % 4], act));
+    }
+  }
+}
+
+#define JKP_CONV3X3_SMEM4(NAME, T, REFLECT)                                                                 \
+  template [[host_name(NAME)]] kernel void k_conv3x3_smem4<T, REFLECT>(                                     \
+      device const real*, constant real4*, constant real*, constant int&, constant int&, constant int&,     \
+      constant int&, constant int&, constant int&, device real*, uint3, uint3);
+JKP_CONV3X3_SMEM4("k_conv3x3_smem4_t8", 8, false)
+JKP_CONV3X3_SMEM4("k_conv3x3_smem4_r_t8", 8, true)
+
+// 2D threadgroup-memory tiled 5x5 convolution (zero-pad or reflect-pad, for RaCo ranker output).
+// Threadgroup: (32, 4) = 128 threads; spatial tile: 64x8 (4 pixels/thread).
+template <int T, bool Reflect>
+kernel void k_conv5x5_smem(device const real* x [[buffer(0)]], constant real4* weight [[buffer(1)]],
+                           constant real* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                           constant int& cin [[buffer(4)]], constant int& cout [[buffer(5)]],
+                           constant int& h [[buffer(6)]], constant int& w [[buffer(7)]],
+                           constant int& act [[buffer(8)]], device real* out [[buffer(9)]],
+                           uint3 tg_id [[threadgroup_position_in_grid]], uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int kTileW = 64, kTileH = 8, kIcTile = 4, kT4 = T / 4;
+  constexpr int kInW = kTileW + 4, kInH = kTileH + 4, kInSz = kInW * kInH;  // 68 * 12 = 816
+  threadgroup real s_in[kIcTile][kInH][kInW];
+  threadgroup float4 s_w[kIcTile][25][kT4];
+
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int ob = int(tg_id.z), oc0 = ob * T;
+  const int blocks = (cout + T - 1) / T;
+  const int bx0 = int(tg_id.x) * kTileW, by0 = int(tg_id.y) * kTileH;
+  const size_t hw = size_t(h) * w;
+
+  int l_off[7];
+  bool l_ok[7];
+  for (int k = 0; k < 7; ++k) {
+    const int idx = tid + k * 128;
+    if (idx < kInSz) {
+      const int ly = idx / kInW, lx = idx - ly * kInW;
+      const int ry = by0 + ly - 2, rx = bx0 + lx - 2;
+      if (Reflect) {
+        l_off[k] = mirror(ry, h) * w + mirror(rx, w);
+        l_ok[k] = true;
+      } else {
+        const bool ok = ry >= 0 && ry < h && rx >= 0 && rx < w;
+        l_ok[k] = ok;
+        l_off[k] = ok ? (ry * w + rx) : 0;
+      }
+    } else {
+      l_off[k] = 0;
+      l_ok[k] = false;
+    }
+  }
+
+  float4 acc00[kT4], acc01[kT4], acc10[kT4], acc11[kT4];
+  for (int t = 0; t < T; ++t) {
+    const float bv = (has_bias && oc0 + t < cout) ? float(bias[oc0 + t]) : 0.0f;
+    acc00[t / 4][t % 4] = bv;
+    acc01[t / 4][t % 4] = bv;
+    acc10[t / 4][t % 4] = bv;
+    acc11[t / 4][t % 4] = bv;
+  }
+
+  for (int ic0 = 0; ic0 < cin; ic0 += kIcTile) {
+    const int ic_cnt = min(kIcTile, cin - ic0);
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      device const real* plane = x + size_t(ic0 + ic) * hw;
+      threadgroup real* dst = &s_in[ic][0][0];
+      for (int k = 0; k < 7; ++k) {
+        const int idx = tid + k * 128;
+        if (idx < kInSz) dst[idx] = l_ok[k] ? plane[l_off[k]] : real(0.0f);
+      }
+    }
+    const int total_w = ic_cnt * 25 * kT4;
+    for (int idx = tid; idx < total_w; idx += 128) {
+      const int q = idx % kT4, tmp = idx / kT4, tap = tmp % 25, ic = tmp / 25;
+      s_w[ic][tap][q] = float4(weight[((size_t(ic0 + ic) * 25 + tap) * blocks + ob) * kT4 + q]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      for (int ky = 0; ky < 5; ++ky) {
+        for (int kx = 0; kx < 5; ++kx) {
+          const float4 u0 = float4(float(s_in[ic][2 * ty + ky][tx + kx]));
+          const float4 v0 = float4(float(s_in[ic][2 * ty + ky][tx + 32 + kx]));
+          const float4 u1 = float4(float(s_in[ic][2 * ty + 1 + ky][tx + kx]));
+          const float4 v1 = float4(float(s_in[ic][2 * ty + 1 + ky][tx + 32 + kx]));
+          threadgroup const float4* wp = s_w[ic][ky * 5 + kx];
+          for (int q = 0; q < kT4; ++q) {
+            const float4 wt = wp[q];
+            JKP_MAC(acc00[q], wt, u0);
+            JKP_MAC(acc01[q], wt, v0);
+            JKP_MAC(acc10[q], wt, u1);
+            JKP_MAC(acc11[q], wt, v1);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int x0 = bx0 + tx, x1 = x0 + 32;
+  const int y0 = by0 + 2 * ty, y1 = y0 + 1;
+  if (y0 < h) {
+    if (x0 < w) {
+      const size_t pix = size_t(y0) * w + x0;
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc00[t / 4][t % 4], act));
+    }
+    if (x1 < w) {
+      const size_t pix = size_t(y0) * w + x1;
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc01[t / 4][t % 4], act));
+    }
+  }
+  if (y1 < h) {
+    if (x0 < w) {
+      const size_t pix = size_t(y1) * w + x0;
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc10[t / 4][t % 4], act));
+    }
+    if (x1 < w) {
+      const size_t pix = size_t(y1) * w + x1;
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = real(activate(acc11[t / 4][t % 4], act));
+    }
+  }
+}
+
+#define JKP_CONV5X5_SMEM(NAME, T, REFLECT)                                                                  \
+  template [[host_name(NAME)]] kernel void k_conv5x5_smem<T, REFLECT>(                                      \
+      device const real*, constant real4*, constant real*, constant int&, constant int&, constant int&,     \
+      constant int&, constant int&, constant int&, device real*, uint3, uint3);
+JKP_CONV5X5_SMEM("k_conv5x5_smem_t4", 4, false)
+JKP_CONV5X5_SMEM("k_conv5x5_smem_r_t4", 4, true)
+JKP_CONV5X5_SMEM("k_conv5x5_smem_r_t8", 8, true)
+JKP_CONV5X5_SMEM("k_conv5x5_smem_r_t16", 16, true)
+
+// Shared-weight + 2-pixel register-tiled 1x1 convolution / deform sum.
+// Threadgroup: 256 threads; tile: 512 pixels, T output channels per thread.
+template <int T, typename O>
+kernel void k_conv1x1_smem(device const real* x [[buffer(0)]], constant real4* weight [[buffer(1)]],
+                           constant real* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                           constant int& taps [[buffer(4)]], constant int& cout [[buffer(5)]],
+                           constant int& hw [[buffer(6)]], constant int& act [[buffer(7)]],
+                           device O* out [[buffer(8)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                           uint lid [[thread_index_in_threadgroup]]) {
+  constexpr int kKTile = 32, kT4 = T / 4;
+  threadgroup float4 s_w[kKTile][kT4];
+
+  const int tid = int(lid);
+  const int ob = int(tg_id.y), oc0 = ob * T;
+  const int blocks = (cout + T - 1) / T;
+  const int pix0 = int(tg_id.x) * 512 + tid;
+  const int pix1 = pix0 + 256;
+  const bool v0_ok = pix0 < hw, v1_ok = pix1 < hw;
+
+  float4 acc0[kT4], acc1[kT4];
+  for (int t = 0; t < T; ++t) {
+    const float bv = (has_bias && oc0 + t < cout) ? float(bias[oc0 + t]) : 0.0f;
+    acc0[t / 4][t % 4] = bv;
+    acc1[t / 4][t % 4] = bv;
+  }
+
+  for (int k0 = 0; k0 < taps; k0 += kKTile) {
+    const int k_cnt = min(kKTile, taps - k0);
+    const int total_w = k_cnt * kT4;
+    for (int idx = tid; idx < total_w; idx += 256) {
+      const int q = idx % kT4, k = idx / kT4;
+      s_w[k][q] = float4(weight[(size_t(k0 + k) * blocks + ob) * kT4 + q]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = 0; k < k_cnt; ++k) {
+      device const real* plane = x + size_t(k0 + k) * hw;
+      const float4 v0 = float4(v0_ok ? float(plane[pix0]) : 0.0f);
+      const float4 v1 = float4(v1_ok ? float(plane[pix1]) : 0.0f);
+      threadgroup const float4* wp = s_w[k];
+      for (int q = 0; q < kT4; ++q) {
+        const float4 wt = wp[q];
+        JKP_MAC(acc0[q], wt, v0);
+        JKP_MAC(acc1[q], wt, v1);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (v0_ok) {
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix0] = O(activate(acc0[t / 4][t % 4], act));
+  }
+  if (v1_ok) {
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix1] = O(activate(acc1[t / 4][t % 4], act));
+  }
+}
+
+#define JKP_CONV1X1_SMEM(NAME, T, O)                                                                        \
+  template [[host_name(NAME)]] kernel void k_conv1x1_smem<T, O>(                                            \
+      device const real*, constant real4*, constant real*, constant int&, constant int&, constant int&,     \
+      constant int&, constant int&, device O*, uint3, uint);
+JKP_CONV1X1_SMEM("k_conv1x1_smem_t4", 4, real)
+JKP_CONV1X1_SMEM("k_conv1x1_smem_t8", 8, real)
+JKP_CONV1X1_SMEM("k_conv1x1_smem_t12", 12, real)
+JKP_CONV1X1_SMEM("k_conv1x1_smem_t16", 16, real)
+#ifdef JKP_FP16
+JKP_CONV1X1_SMEM("k_conv1x1_smem_t4_f32", 4, float)
+JKP_CONV1X1_SMEM("k_conv1x1_smem_t8_f32", 8, float)
+JKP_CONV1X1_SMEM("k_conv1x1_smem_t16_f32", 16, float)
+#endif
+
+#if defined(JKP_FP16) && defined(JKP_SIMDGROUP_MATRIX)
+// Apple Silicon (Apple7+) simdgroup_half8x8 -> simdgroup_float8x8 3x3 convolution (zero-pad or reflect-pad).
+// Threadgroup: 128 threads = 4 SIMD groups; spatial tile: 32x4 = 128 pixels (SIMD group sg owns row sg, 32 pixels).
+// Channel tile: BM in {16, 32}, BK = 8. Uses param_tiled(weight, 16) layout.
+// Zero s_b repacking and only 1 threadgroup_barrier per 8 input channels!
+template <int BM, bool Reflect>
+kernel void k_conv3x3_sgemm(device const half* x [[buffer(0)]], constant half* weight [[buffer(1)]],
+                            constant half* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                            constant int& cin [[buffer(4)]], constant int& cout [[buffer(5)]],
+                            constant int& h [[buffer(6)]], constant int& w [[buffer(7)]],
+                            constant int& act [[buffer(8)]], device half* out [[buffer(9)]],
+                            uint3 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int kTileW = 32, kTileH = 4, kInW = 36, kInH = 6, kInPlane = kInH * kInW;  // 216 halfs/ch
+  constexpr int kBK = 8, kMTiles = BM / 8;
+  threadgroup half s_in[kBK][kInH][kInW];   // 8 * 6 * 36 * 2 = 3,456 B
+  threadgroup half s_w[9][BM][kBK];         // 9 * BM * 8 * 2 <= 4,608 B
+  threadgroup float s_c[4][8][32];          // 4 * 8 * 32 * 4 = 4,096 B (per-SIMD-group epilogue)
+
+  const int bx0 = int(tg_id.x) * kTileW, by0 = int(tg_id.y) * kTileH;
+  const int oc0 = int(tg_id.z) * BM;
+  const int blocks16 = (cout + 15) / 16;
+  const size_t hw = size_t(h) * w;
+
+  // Precompute the 2 (ceil(204 / 128)) spatial input offsets for the 6x34 halo region once outside the ic loop.
+  int l_off0 = 0, l_off1 = 0;
+  bool l_ok0 = false, l_ok1 = false;
+  int l_ly0 = 0, l_lx0 = 0, l_ly1 = 0, l_lx1 = 0;
+  {
+    l_ly0 = int(tid) / 34;
+    l_lx0 = int(tid) - l_ly0 * 34;
+    const int ry = by0 + l_ly0 - 1, rx = bx0 + l_lx0 - 1;
+    if (Reflect) {
+      l_off0 = mirror(ry, h) * w + mirror(rx, w);
+      l_ok0 = true;
+    } else if (ry >= 0 && ry < h && rx >= 0 && rx < w) {
+      l_off0 = ry * w + rx;
+      l_ok0 = true;
+    }
+  }
+  const int idx1 = int(tid) + 128;
+  if (idx1 < 6 * 34) {
+    l_ly1 = idx1 / 34;
+    l_lx1 = idx1 - l_ly1 * 34;
+    const int ry = by0 + l_ly1 - 1, rx = bx0 + l_lx1 - 1;
+    if (Reflect) {
+      l_off1 = mirror(ry, h) * w + mirror(rx, w);
+      l_ok1 = true;
+    } else if (ry >= 0 && ry < h && rx >= 0 && rx < w) {
+      l_off1 = ry * w + rx;
+      l_ok1 = true;
+    }
+  }
+
+  simdgroup_float8x8 acc[kMTiles][4];
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[m][j] = simdgroup_float8x8(0.0f);
+
+  for (int ic0 = 0; ic0 < cin; ic0 += kBK) {
+    const int ic_cnt = min(kBK, cin - ic0);
+    for (int ic = 0; ic < kBK; ++ic) {
+      if (ic < ic_cnt) {
+        device const half* plane = x + size_t(ic0 + ic) * hw;
+        s_in[ic][l_ly0][l_lx0] = l_ok0 ? plane[l_off0] : half(0.0h);
+        if (idx1 < 6 * 34) s_in[ic][l_ly1][l_lx1] = l_ok1 ? plane[l_off1] : half(0.0h);
+      } else {
+        s_in[ic][l_ly0][l_lx0] = half(0.0h);
+        if (idx1 < 6 * 34) s_in[ic][l_ly1][l_lx1] = half(0.0h);
+      }
+    }
+    // Load weights for all 9 taps into s_w[tap][m][ic] from param_tiled(weight, 16).
+    const int total_w = 9 * BM * kBK;
+    for (int idx = int(tid); idx < total_w; idx += 128) {
+      const int ic = idx & 7;
+      const int rem = idx >> 3;
+      const int m = rem % BM;
+      const int tap = rem / BM;
+      const int ob16 = (oc0 + m) >> 4, loc = m & 15;
+      half wv = half(0.0h);
+      if (ic < ic_cnt && ob16 < blocks16)
+        wv = weight[(size_t((ic0 + ic) * 9 + tap) * blocks16 + ob16) * 16 + loc];
+      s_w[tap][m][ic] = wv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ky = 0; ky < 3; ++ky) {
+#pragma unroll
+      for (int kx = 0; kx < 3; ++kx) {
+        const int tap = ky * 3 + kx;
+        simdgroup_half8x8 b_frag[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          simdgroup_load(b_frag[j], &s_in[0][sg + ky][kx + j * 8], kInPlane);
+#pragma unroll
+        for (int m = 0; m < kMTiles; ++m) {
+          simdgroup_half8x8 a_frag;
+          simdgroup_load(a_frag, &s_w[tap][m * 8][0], kBK);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[m][j], a_frag, b_frag[j], acc[m][j]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int y = by0 + int(sg);
+  const int xo = bx0 + int(lane);
+  const bool pix_ok = (y < h && xo < w);
+  const size_t pix = size_t(y) * w + xo;
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) simdgroup_store(acc[m][j], &s_c[sg][0][j * 8], 32);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (pix_ok) {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int oc = oc0 + m * 8 + r;
+        if (oc < cout) {
+          const float v = s_c[sg][r][lane] + (has_bias ? float(bias[oc]) : 0.0f);
+          out[size_t(oc) * hw + pix] = half(activate(v, act));
+        }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+#define JKP_CONV3X3_SGEMM(NAME, BM, REFLECT)                                                                \
+  template [[host_name(NAME)]] kernel void k_conv3x3_sgemm<BM, REFLECT>(                                    \
+      device const half*, constant half*, constant half*, constant int&, constant int&, constant int&,      \
+      constant int&, constant int&, constant int&, device half*, uint3, uint, uint, uint);
+JKP_CONV3X3_SGEMM("k_conv3x3_sgemm_m16", 16, false)
+JKP_CONV3X3_SGEMM("k_conv3x3_sgemm_m32", 32, false)
+JKP_CONV3X3_SGEMM("k_conv3x3_sgemm_r_m16", 16, true)
+JKP_CONV3X3_SGEMM("k_conv3x3_sgemm_r_m32", 32, true)
+
+// 2-rows-per-SIMD-group 32x8 spatial tile for BM=16 (e.g. ALIKED 16->16 1088x800):
+// Cuts halo DRAM amplification from 1.59x to 1.33x, reuses b_frag across adjacent rows (-33% loads),
+// and halves weight loads per pixel. Only 32 float registers/thread (16 8x8 tiles).
+template <bool Reflect>
+kernel void k_conv3x3_sgemm_m16_2r(device const half* x [[buffer(0)]], constant half* weight [[buffer(1)]],
+                                   constant half* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                                   constant int& cin [[buffer(4)]], constant int& cout [[buffer(5)]],
+                                   constant int& h [[buffer(6)]], constant int& w [[buffer(7)]],
+                                   constant int& act [[buffer(8)]], device half* out [[buffer(9)]],
+                                   uint3 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int kTileW = 32, kTileH = 8, kInW = 36, kInH = 10, kInPlane = kInH * kInW;  // 360 halfs/ch
+  constexpr int kBK = 8, kInSz = 10 * 34;                                               // 340
+  threadgroup half s_in[kBK][kInH][kInW];  // 8 * 10 * 36 * 2 = 5,760 B
+  threadgroup half s_w[9][16][kBK];        // 9 * 16 * 8 * 2 = 2,304 B
+  threadgroup float s_c[4][8][32];         // 4,096 B
+
+  const int bx0 = int(tg_id.x) * kTileW, by0 = int(tg_id.y) * kTileH;
+  const int oc0 = int(tg_id.z) * 16;
+  const int blocks16 = (cout + 15) / 16;
+  const size_t hw = size_t(h) * w;
+
+  // Precompute the 3 (ceil(340 / 128)) spatial offsets for the 10x34 halo region once.
+  int l_off[3], l_ly[3], l_lx[3];
+  bool l_ok[3];
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int idx = int(tid) + k * 128;
+    if (idx < kInSz) {
+      l_ly[k] = idx / 34;
+      l_lx[k] = idx - l_ly[k] * 34;
+      const int ry = by0 + l_ly[k] - 1, rx = bx0 + l_lx[k] - 1;
+      if (Reflect) {
+        l_off[k] = mirror(ry, h) * w + mirror(rx, w);
+        l_ok[k] = true;
+      } else {
+        const bool ok = ry >= 0 && ry < h && rx >= 0 && rx < w;
+        l_ok[k] = ok;
+        l_off[k] = ok ? (ry * w + rx) : 0;
+      }
+    } else {
+      l_off[k] = 0;
+      l_ly[k] = 0;
+      l_lx[k] = 0;
+      l_ok[k] = false;
+    }
+  }
+
+  simdgroup_float8x8 acc0[2][4], acc1[2][4];
+#pragma unroll
+  for (int m = 0; m < 2; ++m)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      acc0[m][j] = simdgroup_float8x8(0.0f);
+      acc1[m][j] = simdgroup_float8x8(0.0f);
+    }
+
+  const int row0 = int(sg) * 2;
+  for (int ic0 = 0; ic0 < cin; ic0 += kBK) {
+    const int ic_cnt = min(kBK, cin - ic0);
+    for (int ic = 0; ic < kBK; ++ic) {
+      if (ic < ic_cnt) {
+        device const half* plane = x + size_t(ic0 + ic) * hw;
+#pragma unroll
+        for (int k = 0; k < 3; ++k)
+          if (int(tid) + k * 128 < kInSz) s_in[ic][l_ly[k]][l_lx[k]] = l_ok[k] ? plane[l_off[k]] : half(0.0h);
+      } else {
+#pragma unroll
+        for (int k = 0; k < 3; ++k)
+          if (int(tid) + k * 128 < kInSz) s_in[ic][l_ly[k]][l_lx[k]] = half(0.0h);
+      }
+    }
+    const int total_w = 9 * 16 * kBK;
+    for (int idx = int(tid); idx < total_w; idx += 128) {
+      const int ic = idx & 7, rem = idx >> 3, m = rem & 15, tap = rem >> 4;
+      const int ob16 = (oc0 + m) >> 4;
+      half wv = half(0.0h);
+      if (ic < ic_cnt && ob16 < blocks16)
+        wv = weight[(size_t((ic0 + ic) * 9 + tap) * blocks16 + ob16) * 16 + m];
+      s_w[tap][m][ic] = wv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int kx = 0; kx < 3; ++kx) {
+      simdgroup_half8x8 b_cur[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) simdgroup_load(b_cur[j], &s_in[0][row0][kx + j * 8], kInPlane);
+#pragma unroll
+      for (int ky = 0; ky < 3; ++ky) {
+        simdgroup_half8x8 b_nxt[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) simdgroup_load(b_nxt[j], &s_in[0][row0 + ky + 1][kx + j * 8], kInPlane);
+        const int tap = ky * 3 + kx;
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+          simdgroup_half8x8 a_frag;
+          simdgroup_load(a_frag, &s_w[tap][m * 8][0], kBK);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            simdgroup_multiply_accumulate(acc0[m][j], a_frag, b_cur[j], acc0[m][j]);
+            simdgroup_multiply_accumulate(acc1[m][j], a_frag, b_nxt[j], acc1[m][j]);
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) b_cur[j] = b_nxt[j];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int y0 = by0 + row0, y1 = y0 + 1, xo = bx0 + int(lane);
+  const bool x_ok = xo < w;
+  if (y0 < h) {
+    const size_t pix = size_t(y0) * w + xo;
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) simdgroup_store(acc0[m][j], &s_c[sg][0][j * 8], 32);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (x_ok) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          const int oc = oc0 + m * 8 + r;
+          if (oc < cout) {
+            const float v = s_c[sg][r][lane] + (has_bias ? float(bias[oc]) : 0.0f);
+            out[size_t(oc) * hw + pix] = half(activate(v, act));
+          }
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if (y1 < h) {
+    const size_t pix = size_t(y1) * w + xo;
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) simdgroup_store(acc1[m][j], &s_c[sg][0][j * 8], 32);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (x_ok) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          const int oc = oc0 + m * 8 + r;
+          if (oc < cout) {
+            const float v = s_c[sg][r][lane] + (has_bias ? float(bias[oc]) : 0.0f);
+            out[size_t(oc) * hw + pix] = half(activate(v, act));
+          }
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+template [[host_name("k_conv3x3_sgemm_m16_2r")]] kernel void k_conv3x3_sgemm_m16_2r<false>(
+    device const half*, constant half*, constant half*, constant int&, constant int&, constant int&, constant int&,
+    constant int&, constant int&, device half*, uint3, uint, uint, uint);
+template [[host_name("k_conv3x3_sgemm_r_m16_2r")]] kernel void k_conv3x3_sgemm_m16_2r<true>(
+    device const half*, constant half*, constant half*, constant int&, constant int&, constant int&, constant int&,
+    constant int&, constant int&, device half*, uint3, uint, uint, uint);
+
+// Apple Silicon (Apple7+) simdgroup_half8x8 -> simdgroup_float8x8 1x1 conv / deform_sum:
+// C[cout, hw] = W * X[taps, hw]. Threadgroup: 128 threads = 4 SIMD groups; tile: BM(16 or 32) x 128 pixels.
+template <int BM, typename O>
+kernel void k_conv1x1_sgemm(device const half* x [[buffer(0)]], constant half* weight [[buffer(1)]],
+                            constant half* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                            constant int& taps [[buffer(4)]], constant int& cout [[buffer(5)]],
+                            constant int& hw [[buffer(6)]], constant int& act [[buffer(7)]],
+                            device O* out [[buffer(8)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int kBK = 16, kMTiles = BM / 8;
+  threadgroup half s_b[kBK][128];   // 4,096 B
+  threadgroup half s_a[BM][kBK];    // 512 - 1,024 B
+  threadgroup float s_c[4][8][32];  // 4,096 B
+
+  const int pix0 = int(tg_id.x) * 128;
+  const int oc0 = int(tg_id.y) * BM;
+  const int blocks16 = (cout + 15) / 16;
+
+  simdgroup_float8x8 acc[kMTiles][4];
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[m][j] = simdgroup_float8x8(0.0f);
+
+  for (int k0 = 0; k0 < taps; k0 += kBK) {
+    const int k_cnt = min(kBK, taps - k0);
+    if (pix0 + 128 <= hw) {
+      // Fast vectorized half4 loads (4 loads/thread instead of 16 scalar loads).
+#pragma unroll
+      for (int iter = 0; iter < 4; ++iter) {
+        const int idx4 = int(tid) + iter * 128;
+        const int n4 = idx4 & 31, k = idx4 >> 5;
+        half4 v = half4(0.0h);
+        if (k < k_cnt) v = half4(reinterpret_cast<device const packed_half4*>(x + size_t(k0 + k) * hw + pix0 + n4 * 4)[0]);
+        *reinterpret_cast<threadgroup half4*>(&s_b[k][n4 * 4]) = v;
+      }
+    } else {
+      for (int idx = int(tid); idx < kBK * 128; idx += 128) {
+        const int n = idx & 127, k = idx >> 7;
+        const int pix = pix0 + n;
+        s_b[k][n] = (k < k_cnt && pix < hw) ? x[size_t(k0 + k) * hw + pix] : half(0.0h);
+      }
+    }
+    for (int idx = int(tid); idx < BM * kBK; idx += 128) {
+      const int k = idx & 15, m = idx >> 4;
+      const int ob16 = (oc0 + m) >> 4, loc = m & 15;
+      s_a[m][k] = (k < k_cnt && ob16 < blocks16) ? weight[(size_t(k0 + k) * blocks16 + ob16) * 16 + loc] : half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ks = 0; ks < kBK; ks += 8) {
+      simdgroup_half8x8 b_frag[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) simdgroup_load(b_frag[j], &s_b[ks][sg * 32 + j * 8], 128);
+#pragma unroll
+      for (int m = 0; m < kMTiles; ++m) {
+        simdgroup_half8x8 a_frag;
+        simdgroup_load(a_frag, &s_a[m * 8][ks], kBK);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[m][j], a_frag, b_frag[j], acc[m][j]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int pix = pix0 + int(sg) * 32 + int(lane);
+  const bool pix_ok = pix < hw;
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) simdgroup_store(acc[m][j], &s_c[sg][0][j * 8], 32);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (pix_ok) {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int oc = oc0 + m * 8 + r;
+        if (oc < cout) {
+          const float v = s_c[sg][r][lane] + (has_bias ? float(bias[oc]) : 0.0f);
+          out[size_t(oc) * hw + pix] = O(activate(v, act));
+        }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+#define JKP_CONV1X1_SGEMM(NAME, BM, O)                                                                      \
+  template [[host_name(NAME)]] kernel void k_conv1x1_sgemm<BM, O>(                                          \
+      device const half*, constant half*, constant half*, constant int&, constant int&, constant int&,      \
+      constant int&, constant int&, device O*, uint3, uint, uint, uint);
+JKP_CONV1X1_SGEMM("k_conv1x1_sgemm_m16", 16, half)
+JKP_CONV1X1_SGEMM("k_conv1x1_sgemm_m32", 32, half)
+JKP_CONV1X1_SGEMM("k_conv1x1_sgemm_m32_f32", 32, float)
+
+// Smaller BN=64 variant of k_conv1x1_sgemm for small spatial maps (e.g. 34x25 deform layers)
+// to generate 2x-4x more threadgroups across all 20 GPU cores.
+template <int BM>
+kernel void k_conv1x1_sgemm_n64(device const half* x [[buffer(0)]], constant half* weight [[buffer(1)]],
+                                constant half* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                                constant int& taps [[buffer(4)]], constant int& cout [[buffer(5)]],
+                                constant int& hw [[buffer(6)]], constant int& act [[buffer(7)]],
+                                device half* out [[buffer(8)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int kBK = 16, kMTiles = BM / 8;
+  threadgroup half s_b[kBK][64];    // 2,048 B
+  threadgroup half s_a[BM][kBK];    // 512 - 1,024 B
+  threadgroup float s_c[4][8][16];  // 2,048 B
+
+  const int pix0 = int(tg_id.x) * 64;
+  const int oc0 = int(tg_id.y) * BM;
+  const int blocks16 = (cout + 15) / 16;
+
+  simdgroup_float8x8 acc[kMTiles][2];
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m) {
+    acc[m][0] = simdgroup_float8x8(0.0f);
+    acc[m][1] = simdgroup_float8x8(0.0f);
+  }
+
+  for (int k0 = 0; k0 < taps; k0 += kBK) {
+    const int k_cnt = min(kBK, taps - k0);
+    for (int idx = int(tid); idx < kBK * 64; idx += 128) {
+      const int n = idx & 63, k = idx >> 6;
+      const int pix = pix0 + n;
+      s_b[k][n] = (k < k_cnt && pix < hw) ? x[size_t(k0 + k) * hw + pix] : half(0.0h);
+    }
+    for (int idx = int(tid); idx < BM * kBK; idx += 128) {
+      const int k = idx & 15, m = idx >> 4;
+      const int ob16 = (oc0 + m) >> 4, loc = m & 15;
+      s_a[m][k] = (k < k_cnt && ob16 < blocks16) ? weight[(size_t(k0 + k) * blocks16 + ob16) * 16 + loc] : half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ks = 0; ks < kBK; ks += 8) {
+      simdgroup_half8x8 b0, b1;
+      simdgroup_load(b0, &s_b[ks][sg * 16], 64);
+      simdgroup_load(b1, &s_b[ks][sg * 16 + 8], 64);
+#pragma unroll
+      for (int m = 0; m < kMTiles; ++m) {
+        simdgroup_half8x8 a_frag;
+        simdgroup_load(a_frag, &s_a[m * 8][ks], kBK);
+        simdgroup_multiply_accumulate(acc[m][0], a_frag, b0, acc[m][0]);
+        simdgroup_multiply_accumulate(acc[m][1], a_frag, b1, acc[m][1]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int lx = int(lane) & 15, row_half = int(lane) >> 4;
+  const int pix = pix0 + int(sg) * 16 + lx;
+  const bool pix_ok = pix < hw;
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m) {
+    simdgroup_store(acc[m][0], &s_c[sg][0][0], 16);
+    simdgroup_store(acc[m][1], &s_c[sg][0][8], 16);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (pix_ok) {
+#pragma unroll
+      for (int r = row_half * 4; r < row_half * 4 + 4; ++r) {
+        const int oc = oc0 + m * 8 + r;
+        if (oc < cout) {
+          const float v = s_c[sg][r][lx] + (has_bias ? float(bias[oc]) : 0.0f);
+          out[size_t(oc) * hw + pix] = half(activate(v, act));
+        }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+template [[host_name("k_conv1x1_sgemm_n64_m16")]] kernel void k_conv1x1_sgemm_n64<16>(
+    device const half*, constant half*, constant half*, constant int&, constant int&, constant int&, constant int&,
+    constant int&, device half*, uint3, uint, uint, uint);
+template [[host_name("k_conv1x1_sgemm_n64_m32")]] kernel void k_conv1x1_sgemm_n64<32>(
+    device const half*, constant half*, constant half*, constant int&, constant int&, constant int&, constant int&,
+    constant int&, device half*, uint3, uint, uint, uint);
+
+// Apple Silicon (Apple7+) simdgroup_half8x8 -> simdgroup_float8x8 stride-2 3x3 conv (XFeat).
+// Threadgroup: 128 threads = 4 SIMD groups; spatial output tile: 16x4 = 64 pixels (sg owns row sg, 16 pixels).
+// Splits input halo (33x9) into even/odd columns so every kx tap is contiguous for simdgroup_load!
+template <int BM>
+kernel void k_conv3x3_s2_sgemm(device const half* x [[buffer(0)]], constant half* weight [[buffer(1)]],
+                               constant half* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                               constant int& cin [[buffer(4)]], constant int& cout [[buffer(5)]],
+                               constant int& h [[buffer(6)]], constant int& w [[buffer(7)]],
+                               constant int& oh [[buffer(8)]], constant int& ow [[buffer(9)]],
+                               constant int& act [[buffer(10)]], device half* out [[buffer(11)]],
+                               uint3 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int kTileW = 16, kTileH = 4, kInH = 9, kHalfW = 18, kPlane = kInH * kHalfW;  // 162 halfs/ch
+  constexpr int kBK = 8, kMTiles = BM / 8;
+  // s_even holds sx = 2*bx0 + 2*c (c in 0..16), s_odd holds sx = 2*bx0 - 1 + 2*c (c in 0..16).
+  threadgroup half s_even[kBK][kInH][kHalfW];  // 2,592 B
+  threadgroup half s_odd[kBK][kInH][kHalfW];   // 2,592 B
+  threadgroup half s_w[9][BM][kBK];            // <= 4,608 B
+  threadgroup float s_c[4][8][16];             // 2,048 B
+
+  const int bx0 = int(tg_id.x) * kTileW, by0 = int(tg_id.y) * kTileH;
+  const int oc0 = int(tg_id.z) * BM;
+  const int blocks16 = (cout + 15) / 16;
+  const size_t in_hw = size_t(h) * w, out_hw = size_t(oh) * ow;
+
+  simdgroup_float8x8 acc[kMTiles][2];
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m)
+#pragma unroll
+    for (int j = 0; j < 2; ++j) acc[m][j] = simdgroup_float8x8(0.0f);
+
+  for (int ic0 = 0; ic0 < cin; ic0 += kBK) {
+    const int ic_cnt = min(kBK, cin - ic0);
+    // Load 9 x 33 input halo per channel into s_even / s_odd.
+    for (int ic = 0; ic < kBK; ++ic) {
+      device const half* plane = x + size_t(ic0 + ic) * in_hw;
+      for (int idx = int(tid); idx < kInH * 17; idx += 128) {
+        const int ly = idx / 17, c = idx - ly * 17;
+        const int sy = 2 * by0 + ly - 1;
+        const int sx_odd = 2 * bx0 + 2 * c - 1;
+        const int sx_even = 2 * bx0 + 2 * c;
+        const bool y_ok = (ic < ic_cnt && sy >= 0 && sy < h);
+        s_odd[ic][ly][c] = (y_ok && sx_odd >= 0 && sx_odd < w) ? plane[size_t(sy) * w + sx_odd] : half(0.0h);
+        s_even[ic][ly][c] = (y_ok && sx_even >= 0 && sx_even < w) ? plane[size_t(sy) * w + sx_even] : half(0.0h);
+      }
+    }
+    const int total_w = 9 * BM * kBK;
+    for (int idx = int(tid); idx < total_w; idx += 128) {
+      const int ic = idx & 7;
+      const int rem = idx >> 3;
+      const int m = rem % BM;
+      const int tap = rem / BM;
+      const int ob16 = (oc0 + m) >> 4, loc = m & 15;
+      half wv = half(0.0h);
+      if (ic < ic_cnt && ob16 < blocks16)
+        wv = weight[(size_t((ic0 + ic) * 9 + tap) * blocks16 + ob16) * 16 + loc];
+      s_w[tap][m][ic] = wv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ky = 0; ky < 3; ++ky) {
+      const int row = 2 * int(sg) + ky;
+      // kx = 0 -> s_odd[..][row][0..15]
+      // kx = 1 -> s_even[..][row][0..15]
+      // kx = 2 -> s_odd[..][row][1..16]
+#pragma unroll
+      for (int kx = 0; kx < 3; ++kx) {
+        const int tap = ky * 3 + kx;
+        simdgroup_half8x8 b_frag[2];
+        if (kx == 0) {
+          simdgroup_load(b_frag[0], &s_odd[0][row][0], kPlane);
+          simdgroup_load(b_frag[1], &s_odd[0][row][8], kPlane);
+        } else if (kx == 1) {
+          simdgroup_load(b_frag[0], &s_even[0][row][0], kPlane);
+          simdgroup_load(b_frag[1], &s_even[0][row][8], kPlane);
+        } else {
+          simdgroup_load(b_frag[0], &s_odd[0][row][1], kPlane);
+          simdgroup_load(b_frag[1], &s_odd[0][row][9], kPlane);
+        }
+#pragma unroll
+        for (int m = 0; m < kMTiles; ++m) {
+          simdgroup_half8x8 a_frag;
+          simdgroup_load(a_frag, &s_w[tap][m * 8][0], kBK);
+          simdgroup_multiply_accumulate(acc[m][0], a_frag, b_frag[0], acc[m][0]);
+          simdgroup_multiply_accumulate(acc[m][1], a_frag, b_frag[1], acc[m][1]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int y = by0 + int(sg);
+  const int lx = int(lane) & 15, row_half = int(lane) >> 4;  // 2 threads per col -> 4 rows each
+  const int xo = bx0 + lx;
+  const bool pix_ok = (y < oh && xo < ow);
+  const size_t pix = size_t(y) * ow + xo;
+#pragma unroll
+  for (int m = 0; m < kMTiles; ++m) {
+    simdgroup_store(acc[m][0], &s_c[sg][0][0], 16);
+    simdgroup_store(acc[m][1], &s_c[sg][0][8], 16);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (pix_ok) {
+#pragma unroll
+      for (int r = row_half * 4; r < row_half * 4 + 4; ++r) {
+        const int oc = oc0 + m * 8 + r;
+        if (oc < cout) {
+          const float v = s_c[sg][r][lx] + (has_bias ? float(bias[oc]) : 0.0f);
+          out[size_t(oc) * out_hw + pix] = half(activate(v, act));
+        }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+#define JKP_CONV3X3_S2_SGEMM(NAME, BM)                                                                      \
+  template [[host_name(NAME)]] kernel void k_conv3x3_s2_sgemm<BM>(                                          \
+      device const half*, constant half*, constant half*, constant int&, constant int&, constant int&,      \
+      constant int&, constant int&, constant int&, constant int&, constant int&, device half*, uint3, uint, \
+      uint, uint);
+JKP_CONV3X3_S2_SGEMM("k_conv3x3_s2_sgemm_m16", 16)
+JKP_CONV3X3_S2_SGEMM("k_conv3x3_s2_sgemm_m32", 32)
+#endif
+
 // Deformable convolution, step 1. One thread per (kernel tap, pixel): samples every input channel at
 // the offset position. col[(ic * 9 + tap) * hw + pixel].
 kernel void k_deform_sample(device const real* x [[buffer(0)]], device const real* off [[buffer(1)]],
@@ -272,20 +1377,54 @@ JKP_DEFORM_TILE(8)
 JKP_DEFORM_TILE(16)
 JKP_DEFORM_TILE(32)
 
+// Vectorized elementwise add + activation (4 elements per thread).
 kernel void k_add(device const real* a [[buffer(0)]], device const real* b [[buffer(1)]], constant int& n [[buffer(2)]],
                   constant int& act [[buffer(3)]], device real* out [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
-  int i = int(gid);
-  if (i >= n) return;
-  out[i] = real(activate(float(a[i]) + float(b[i]), act));
+  const int i0 = int(gid) * 4;
+  if (i0 >= n) return;
+  if (i0 + 4 <= n) {
+    const float4 va = float4(reinterpret_cast<device const real4*>(a + i0)[0]);
+    const float4 vb = float4(reinterpret_cast<device const real4*>(b + i0)[0]);
+    const float4 s = va + vb;
+    float4 r;
+    if (act == kActNone) {
+      r = s;
+    } else if (act == kActRelu) {
+      r = fmax(s, float4(0.0f));
+    } else {
+      r = float4(activate(s.x, act), activate(s.y, act), activate(s.z, act), activate(s.w, act));
+    }
+    reinterpret_cast<device real4*>(out + i0)[0] = real4(r);
+  } else {
+    for (int i = i0; i < n; ++i) out[i] = real(activate(float(a[i]) + float(b[i]), act));
+  }
 }
 
 kernel void k_avg_pool(device const real* x [[buffer(0)]], constant int& c [[buffer(1)]], constant int& w [[buffer(2)]],
                        constant int& oh [[buffer(3)]], constant int& ow [[buffer(4)]], constant int& k [[buffer(5)]],
                        device real* out [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
-  int i = int(gid), ohw = oh * ow;
+  const int i = int(gid), ohw = oh * ow;
   if (i >= c * ohw) return;
-  int ch = i / ohw, y = (i % ohw) / ow, xo = i % ow;
+  const int ch = i / ohw, rem = i - ch * ohw, y = rem / ow, xo = rem - y * ow;
   device const real* in = x + size_t(ch) * (oh * k) * w;
+  if (k == 2) {
+    device const real* r0 = in + size_t(y * 2) * w + xo * 2;
+    device const real* r1 = r0 + w;
+    const float sum = ((float(r0[0]) + float(r0[1])) + float(r1[0])) + float(r1[1]);
+    out[i] = real(sum * 0.25f);
+    return;
+  }
+  if (k == 4) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      device const real* r = in + size_t(y * 4 + j) * w + xo * 4;
+      const float4 v = float4(reinterpret_cast<device const real4*>(r)[0]);
+      sum = (((sum + v.x) + v.y) + v.z) + v.w;
+    }
+    out[i] = real(sum * 0.0625f);
+    return;
+  }
   float sum = 0;
   for (int j = 0; j < k; ++j)
     for (int q = 0; q < k; ++q) sum += float(in[(y * k + j) * w + xo * k + q]);
@@ -310,11 +1449,16 @@ kernel void k_upsample(device const real* x [[buffer(0)]], constant int& c [[buf
   out[i] = real(h0 * (w0 * float(r0[x0]) + w1 * float(r0[x1])) + h1 * (w0 * float(r1[x0]) + w1 * float(r1[x1])));
 }
 
+// Vectorized copy (4 elements per thread).
 kernel void k_copy(device const real* src [[buffer(0)]], constant int& n [[buffer(1)]], device real* dst [[buffer(2)]],
                    uint gid [[thread_position_in_grid]]) {
-  int i = int(gid);
-  if (i >= n) return;
-  dst[i] = src[i];
+  const int i0 = int(gid) * 4;
+  if (i0 >= n) return;
+  if (i0 + 4 <= n) {
+    reinterpret_cast<device real4*>(dst + i0)[0] = reinterpret_cast<device const real4*>(src + i0)[0];
+  } else {
+    for (int i = i0; i < n; ++i) dst[i] = src[i];
+  }
 }
 
 // One thread per pixel.
@@ -443,6 +1587,224 @@ JKP_CONV_PYRAMID("k_conv1x1_pyramid_t4", 4, real)
 JKP_CONV_PYRAMID("k_conv1x1_pyramid_t8", 8, real)
 JKP_CONV_PYRAMID("k_conv1x1_pyramid_t16", 16, real)
 
+// 1x1 convolution on a pyramid with threadgroup-cached weights and 2 horizontal pixels per thread.
+// Threadgroup: (32, 8) = 256 threads; spatial tile: 64x8 pixels, ob = tg_id.z.
+template <int T>
+inline void pyramid_accum_part_smem(device const real* mp, constant PyramidArgs& a, int p, int base, int X0, int X1,
+                                    int Y, bool ok0, bool ok1, threadgroup const float4* s_w, thread float4* acc0,
+                                    thread float4* acc1) {
+  constexpr int kT4 = T / 4;
+  const int cp = a.c[p];
+  if (cp == 0) return;
+  const size_t pplane = size_t(a.h[p]) * a.w[p];
+  if (a.scale[p] == 1) {
+    const int idx0 = ok0 ? Y * a.w[p] + X0 : 0;
+    const int idx1 = ok1 ? Y * a.w[p] + X1 : 0;
+    for (int ch = 0; ch < cp; ++ch) {
+      device const real* pl = mp + size_t(ch) * pplane;
+      const float4 v0 = float4(ok0 ? float(pl[idx0]) : 0.0f);
+      const float4 v1 = float4(ok1 ? float(pl[idx1]) : 0.0f);
+      threadgroup const float4* wp = s_w + (base + ch) * kT4;
+      for (int q = 0; q < kT4; ++q) {
+        const float4 wt = wp[q];
+        JKP_MAC(acc0[q], wt, v0);
+        JKP_MAC(acc1[q], wt, v1);
+      }
+    }
+    return;
+  }
+  const Taps t0 = ok0 ? part_taps(a, p, X0, Y) : Taps{};
+  const Taps t1 = ok1 ? part_taps(a, p, X1, Y) : Taps{};
+  for (int ch = 0; ch < cp; ++ch) {
+    device const real* pl = mp + size_t(ch) * pplane;
+    const float4 v0 = float4(ok0 ? (t0.h0 * (t0.w0 * float(pl[t0.i00]) + t0.w1 * float(pl[t0.i01])) +
+                                    t0.h1 * (t0.w0 * float(pl[t0.i10]) + t0.w1 * float(pl[t0.i11])))
+                                 : 0.0f);
+    const float4 v1 = float4(ok1 ? (t1.h0 * (t1.w0 * float(pl[t1.i00]) + t1.w1 * float(pl[t1.i01])) +
+                                    t1.h1 * (t1.w0 * float(pl[t1.i10]) + t1.w1 * float(pl[t1.i11])))
+                                 : 0.0f);
+    threadgroup const float4* wp = s_w + (base + ch) * kT4;
+    for (int q = 0; q < kT4; ++q) {
+      const float4 wt = wp[q];
+      JKP_MAC(acc0[q], wt, v0);
+      JKP_MAC(acc1[q], wt, v1);
+    }
+  }
+}
+
+template <int T, typename O>
+kernel void k_conv1x1_pyramid_smem(device const real* p0 [[buffer(0)]], device const real* p1 [[buffer(1)]],
+                                   device const real* p2 [[buffer(2)]], device const real* p3 [[buffer(3)]],
+                                   constant PyramidArgs& a [[buffer(4)]], constant real4* weight [[buffer(5)]],
+                                   constant real* bias [[buffer(6)]], constant int& has_bias [[buffer(7)]],
+                                   constant int& cout [[buffer(8)]], constant int& act [[buffer(9)]],
+                                   device O* out [[buffer(10)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                                   uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int kT4 = T / 4;
+  threadgroup float4 s_w[128 * kT4];
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int ob = int(tg_id.z), oc0 = ob * T;
+  const int blocks = (cout + T - 1) / T;
+  const int total_c = a.c[0] + a.c[1] + a.c[2] + a.c[3];
+
+  const int w_total = total_c * kT4;
+  for (int idx = tid; idx < w_total; idx += 256) {
+    const int q = idx % kT4, ch = idx / kT4;
+    s_w[idx] = float4(weight[(size_t(ch) * blocks + ob) * kT4 + q]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int Y = int(tg_id.y) * 8 + ty;
+  if (Y >= a.H) return;
+  const int X0 = int(tg_id.x) * 64 + tx, X1 = X0 + 32;
+  const bool ok0 = X0 < a.W, ok1 = X1 < a.W;
+  if (!ok0 && !ok1) return;
+
+  float4 acc0[kT4], acc1[kT4];
+  for (int t = 0; t < T; ++t) {
+    const float bv = (has_bias && oc0 + t < cout) ? float(bias[oc0 + t]) : 0.0f;
+    acc0[t / 4][t % 4] = bv;
+    acc1[t / 4][t % 4] = bv;
+  }
+  int base = 0;
+  pyramid_accum_part_smem<T>(p0, a, 0, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+  base += a.c[0];
+  pyramid_accum_part_smem<T>(p1, a, 1, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+  base += a.c[1];
+  pyramid_accum_part_smem<T>(p2, a, 2, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+  base += a.c[2];
+  pyramid_accum_part_smem<T>(p3, a, 3, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+
+  const size_t hw = size_t(a.H) * a.W;
+  if (ok0) {
+    const size_t pix = size_t(Y) * a.W + X0;
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = O(activate(acc0[t / 4][t % 4], act));
+  }
+  if (ok1) {
+    const size_t pix = size_t(Y) * a.W + X1;
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = O(activate(acc1[t / 4][t % 4], act));
+  }
+}
+
+#define JKP_CONV_PYRAMID_SMEM(NAME, T, O)                                                                   \
+  template [[host_name(NAME)]] kernel void k_conv1x1_pyramid_smem<T, O>(                                    \
+      device const real*, device const real*, device const real*, device const real*, constant PyramidArgs&,\
+      constant real4*, constant real*, constant int&, constant int&, constant int&, device O*, uint3, uint3);
+JKP_CONV_PYRAMID_SMEM("k_conv1x1_pyramid_smem_t4", 4, real)
+JKP_CONV_PYRAMID_SMEM("k_conv1x1_pyramid_smem_t8", 8, real)
+JKP_CONV_PYRAMID_SMEM("k_conv1x1_pyramid_smem_t16", 16, real)
+
+// Factored 1x1 pyramid fusion: part 0 (scale 1) is convolved on the fly with W[0..c0), while coarse parts
+// q1, q2, q3 have ALREADY been convolved at their native resolutions to `cout` float channels and are just
+// bilinearly upsampled and added (4x fewer MACs and 4x fewer bilinear loads at full resolution!).
+// Threadgroup: (32, 8) = 256 threads; spatial tile: 64x8 (2 horizontal pixels/thread).
+template <int T, typename O>
+kernel void k_conv1x1_pyramid_fuse(device const real* p0 [[buffer(0)]], device const real* q1 [[buffer(1)]],
+                                   device const real* q2 [[buffer(2)]], device const real* q3 [[buffer(3)]],
+                                   constant PyramidArgs& a [[buffer(4)]], constant real4* weight [[buffer(5)]],
+                                   constant real* bias [[buffer(6)]], constant int& has_bias [[buffer(7)]],
+                                   constant int& cout [[buffer(8)]], constant int& act [[buffer(9)]],
+                                   device O* out [[buffer(10)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                                   uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int kT4 = T / 4;
+  threadgroup float4 s_w[64 * kT4];
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int ob = int(tg_id.z), oc0 = ob * T;
+  const int blocks = (cout + T - 1) / T;
+  const int c0 = a.c[0];
+
+  const int w_total = c0 * kT4;
+  for (int idx = tid; idx < w_total; idx += 256) {
+    const int q = idx % kT4, ch = idx / kT4;
+    s_w[idx] = float4(weight[(size_t(ch) * blocks + ob) * kT4 + q]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int Y = int(tg_id.y) * 8 + ty;
+  if (Y >= a.H) return;
+  const int X0 = int(tg_id.x) * 64 + tx, X1 = X0 + 32;
+  const bool ok0 = X0 < a.W, ok1 = X1 < a.W;
+  if (!ok0 && !ok1) return;
+
+  float4 acc0[kT4], acc1[kT4];
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    const float bv = (has_bias && oc0 + t < cout) ? float(bias[oc0 + t]) : 0.0f;
+    acc0[t / 4][t % 4] = bv;
+    acc1[t / 4][t % 4] = bv;
+  }
+
+  // Part 0 (scale 1, direct).
+  const size_t hw0 = size_t(a.h[0]) * a.w[0];
+  const int idx0 = ok0 ? Y * a.w[0] + X0 : 0;
+  const int idx1 = ok1 ? Y * a.w[0] + X1 : 0;
+  for (int ch = 0; ch < c0; ++ch) {
+    device const real* pl = p0 + size_t(ch) * hw0;
+    const float4 v0 = float4(ok0 ? float(pl[idx0]) : 0.0f);
+    const float4 v1 = float4(ok1 ? float(pl[idx1]) : 0.0f);
+    threadgroup const float4* wp = s_w + ch * kT4;
+#pragma unroll
+    for (int q = 0; q < kT4; ++q) {
+      const float4 wt = wp[q];
+      JKP_MAC(acc0[q], wt, v0);
+      JKP_MAC(acc1[q], wt, v1);
+    }
+  }
+
+  // Coarse parts 1..3: bilinearly sample the pre-convolved `cout`-channel maps.
+  device const real* qs[3] = {q1, q2, q3};
+#pragma unroll
+  for (int p = 1; p < 4; ++p) {
+    if (a.c[p] == 0) continue;
+    const size_t phw = size_t(a.h[p]) * a.w[p];
+    const Taps t0 = ok0 ? part_taps(a, p, X0, Y) : Taps{};
+    const Taps t1 = ok1 ? part_taps(a, p, X1, Y) : Taps{};
+    device const real* qp = qs[p - 1];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+      const int oc = oc0 + t;
+      if (oc >= cout) continue;
+      device const real* pl = qp + size_t(oc) * phw;
+      if (ok0) {
+        const float v = t0.direct ? float(pl[t0.i00])
+                                  : (t0.h0 * (t0.w0 * float(pl[t0.i00]) + t0.w1 * float(pl[t0.i01])) +
+                                     t0.h1 * (t0.w0 * float(pl[t0.i10]) + t0.w1 * float(pl[t0.i11])));
+        acc0[t / 4][t % 4] += v;
+      }
+      if (ok1) {
+        const float v = t1.direct ? float(pl[t1.i00])
+                                  : (t1.h0 * (t1.w0 * float(pl[t1.i00]) + t1.w1 * float(pl[t1.i01])) +
+                                     t1.h1 * (t1.w0 * float(pl[t1.i10]) + t1.w1 * float(pl[t1.i11])));
+        acc1[t / 4][t % 4] += v;
+      }
+    }
+  }
+
+  const size_t hw = size_t(a.H) * a.W;
+  if (ok0) {
+    const size_t pix = size_t(Y) * a.W + X0;
+#pragma unroll
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = O(activate(acc0[t / 4][t % 4], act));
+  }
+  if (ok1) {
+    const size_t pix = size_t(Y) * a.W + X1;
+#pragma unroll
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) out[size_t(oc0 + t) * hw + pix] = O(activate(acc1[t / 4][t % 4], act));
+  }
+}
+
+#define JKP_CONV_PYRAMID_FUSE(NAME, T, O)                                                                   \
+  template [[host_name(NAME)]] kernel void k_conv1x1_pyramid_fuse<T, O>(                                    \
+      device const real*, device const real*, device const real*, device const real*, constant PyramidArgs&,\
+      constant real4*, constant real*, constant int&, constant int&, constant int&, device O*, uint3, uint3);
+JKP_CONV_PYRAMID_FUSE("k_conv1x1_pyramid_fuse_t4", 4, real)
+JKP_CONV_PYRAMID_FUSE("k_conv1x1_pyramid_fuse_t8", 8, real)
+JKP_CONV_PYRAMID_FUSE("k_conv1x1_pyramid_fuse_t16", 16, real)
+
 // L2 norm across the channels of the pyramid at one pixel, as k_l2_normalize computes it.
 inline float pyramid_norm(device const real* p0, device const real* p1, device const real* p2, device const real* p3,
                           constant PyramidArgs& a, thread const Taps* taps) {
@@ -472,6 +1834,142 @@ kernel void k_max_filter(device const float* src [[buffer(0)]], constant int& w 
     for (int k = max(0, y - r); k <= min(h - 1, y + r); ++k) m = fmax(m, src[k * w + x]);
   }
   dst[i] = m;
+}
+
+// Single-pass 2D threadgroup-memory (2r+1)x(2r+1) max filter (r <= 4), 32x8 output tile.
+// Threadgroup: (32, 8) = 256 threads. Eliminates the intermediate horizontal-pass buffer.
+kernel void k_max_filter_2d(device const float* src [[buffer(0)]], constant int& w [[buffer(1)]],
+                            constant int& h [[buffer(2)]], constant int& r [[buffer(3)]],
+                            device float* dst [[buffer(4)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                            uint3 lid [[thread_position_in_threadgroup]]) {
+  threadgroup float s_tile[16 * 40];
+  threadgroup float s_row[16 * 32];
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int x0 = int(tg_id.x) * 32, y0 = int(tg_id.y) * 8;
+  const int tw = 32 + 2 * r, th = 8 + 2 * r, total = tw * th;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int ly = idx / tw, lx = idx - ly * tw;
+    const int sy = min(max(y0 + ly - r, 0), h - 1);
+    const int sx = min(max(x0 + lx - r, 0), w - 1);
+    s_tile[idx] = src[size_t(sy) * w + sx];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int win = 2 * r + 1;
+  for (int ly = ty; ly < th; ly += 8) {
+    const int base = ly * tw + tx;
+    float m = s_tile[base];
+    for (int dx = 1; dx < win; ++dx) m = fmax(m, s_tile[base + dx]);
+    s_row[ly * 32 + tx] = m;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int y = y0 + ty, x = x0 + tx;
+  if (y < h && x < w) {
+    float m = s_row[ty * 32 + tx];
+    for (int dy = 1; dy < win; ++dy) m = fmax(m, s_row[(ty + dy) * 32 + tx]);
+    dst[size_t(y) * w + x] = m;
+  }
+}
+
+// Fused 2D max filter + k_nms_init (r = kRadius = 2): mask[i] = (s[i] == max_window(s)[i]) ? 1 : 0.
+kernel void k_nms_init_2d(device const float* s [[buffer(0)]], constant int& w [[buffer(1)]],
+                          constant int& h [[buffer(2)]], device float* mask [[buffer(3)]],
+                          uint3 tg_id [[threadgroup_position_in_grid]], uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int r = kRadius, tw = 32 + 2 * r, th = 8 + 2 * r, total = tw * th;
+  threadgroup float s_tile[12 * 36];
+  threadgroup float s_row[12 * 32];
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int x0 = int(tg_id.x) * 32, y0 = int(tg_id.y) * 8;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int ly = idx / tw, lx = idx - ly * tw;
+    const int sy = min(max(y0 + ly - r, 0), h - 1), sx = min(max(x0 + lx - r, 0), w - 1);
+    s_tile[idx] = s[size_t(sy) * w + sx];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int ly = ty; ly < th; ly += 8) {
+    const int base = ly * tw + tx;
+    float m = s_tile[base];
+#pragma unroll
+    for (int dx = 1; dx < 2 * r + 1; ++dx) m = fmax(m, s_tile[base + dx]);
+    s_row[ly * 32 + tx] = m;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int y = y0 + ty, x = x0 + tx;
+  if (y < h && x < w) {
+    float m = s_row[ty * 32 + tx];
+#pragma unroll
+    for (int dy = 1; dy < 2 * r + 1; ++dy) m = fmax(m, s_row[(ty + dy) * 32 + tx]);
+    const size_t i = size_t(y) * w + x;
+    mask[i] = (s_tile[(ty + r) * tw + tx + r] == m) ? 1.0f : 0.0f;
+  }
+}
+
+// Fused 2D max filter(mask) + k_nms_suppress (r = kRadius = 2): writes pooled_mask and supp.
+kernel void k_nms_suppress_2d(device const float* s [[buffer(0)]], device const float* mask [[buffer(1)]],
+                              constant int& w [[buffer(2)]], constant int& h [[buffer(3)]],
+                              device float* pooled_mask [[buffer(4)]], device float* supp [[buffer(5)]],
+                              uint3 tg_id [[threadgroup_position_in_grid]], uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int r = kRadius, tw = 32 + 2 * r, th = 8 + 2 * r, total = tw * th;
+  threadgroup float s_tile[12 * 36];
+  threadgroup float s_row[12 * 32];
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int x0 = int(tg_id.x) * 32, y0 = int(tg_id.y) * 8;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int ly = idx / tw, lx = idx - ly * tw;
+    const int sy = min(max(y0 + ly - r, 0), h - 1), sx = min(max(x0 + lx - r, 0), w - 1);
+    s_tile[idx] = mask[size_t(sy) * w + sx];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int ly = ty; ly < th; ly += 8) {
+    const int base = ly * tw + tx;
+    float m = s_tile[base];
+#pragma unroll
+    for (int dx = 1; dx < 2 * r + 1; ++dx) m = fmax(m, s_tile[base + dx]);
+    s_row[ly * 32 + tx] = m;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int y = y0 + ty, x = x0 + tx;
+  if (y < h && x < w) {
+    float m = s_row[ty * 32 + tx];
+#pragma unroll
+    for (int dy = 1; dy < 2 * r + 1; ++dy) m = fmax(m, s_row[(ty + dy) * 32 + tx]);
+    const size_t i = size_t(y) * w + x;
+    pooled_mask[i] = m;
+    supp[i] = m > 0.0f ? 0.0f : s[i];
+  }
+}
+
+// Fused 2D max filter(supp) + k_nms_update (r = kRadius = 2): updates mask in place.
+kernel void k_nms_update_2d(device const float* supp [[buffer(0)]], device const float* pooled_mask [[buffer(1)]],
+                            constant int& w [[buffer(2)]], constant int& h [[buffer(3)]],
+                            device float* mask [[buffer(4)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                            uint3 lid [[thread_position_in_threadgroup]]) {
+  constexpr int r = kRadius, tw = 32 + 2 * r, th = 8 + 2 * r, total = tw * th;
+  threadgroup float s_tile[12 * 36];
+  threadgroup float s_row[12 * 32];
+  const int tx = int(lid.x), ty = int(lid.y), tid = ty * 32 + tx;
+  const int x0 = int(tg_id.x) * 32, y0 = int(tg_id.y) * 8;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int ly = idx / tw, lx = idx - ly * tw;
+    const int sy = min(max(y0 + ly - r, 0), h - 1), sx = min(max(x0 + lx - r, 0), w - 1);
+    s_tile[idx] = supp[size_t(sy) * w + sx];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int ly = ty; ly < th; ly += 8) {
+    const int base = ly * tw + tx;
+    float m = s_tile[base];
+#pragma unroll
+    for (int dx = 1; dx < 2 * r + 1; ++dx) m = fmax(m, s_tile[base + dx]);
+    s_row[ly * 32 + tx] = m;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int y = y0 + ty, x = x0 + tx;
+  if (y < h && x < w) {
+    float m = s_row[ty * 32 + tx];
+#pragma unroll
+    for (int dy = 1; dy < 2 * r + 1; ++dy) m = fmax(m, s_row[(ty + dy) * 32 + tx]);
+    const size_t i = size_t(y) * w + x;
+    if (s_tile[(ty + r) * tw + tx + r] == m && !(pooled_mask[i] > 0.0f)) mask[i] = 1.0f;
+  }
 }
 
 // mask = 1 where the score is the maximum of its window.
@@ -569,6 +2067,242 @@ kernel void k_rank_sort(device const float* v [[buffer(0)]], device const int* i
     rank += (vj > vi || (vj == vi && jd < id)) ? 1 : 0;
   }
   sorted[rank] = id;
+}
+
+// Fast zero-fill for uint buffers inside the active compute encoder (4 uints/thread).
+kernel void k_zero_u32(device uint* dst [[buffer(0)]], constant int& n [[buffer(1)]],
+                       uint gid [[thread_position_in_grid]]) {
+  const int i0 = int(gid) * 4;
+  if (i0 >= n) return;
+  if (i0 + 4 <= n) {
+    reinterpret_cast<device packed_uint4*>(dst + i0)[0] = uint4(0u);
+  } else {
+    for (int i = i0; i < n; ++i) dst[i] = 0u;
+  }
+}
+
+// Coalesced SIMD-group parallel count & write for ordered compaction (1 threadgroup of 256 threads per kScanBlock).
+kernel void k_select_count_blk(device const float* v [[buffer(0)]], constant int& n [[buffer(1)]],
+                               constant int& mode [[buffer(2)]], constant float& th [[buffer(3)]],
+                               device uint* counts [[buffer(4)]], uint tg_id [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+  const int idx = int(tg_id) * kScanBlock + int(tid);
+  const uint hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  const uint ssum = simd_sum(hit);
+  threadgroup uint sg_sums[8];
+  if (lane == 0) sg_sums[sg] = ssum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint total = 0u;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) total += sg_sums[s];
+    counts[tg_id] = total;
+  }
+}
+
+// Parallel exclusive prefix sum over block counts in one 256-thread threadgroup; counts[blocks] = total.
+kernel void k_select_scan_blk(device uint* counts [[buffer(0)]], constant int& blocks [[buffer(1)]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup uint s_tot[256];
+  const int chunk = (blocks + 255) / 256;
+  const int start = int(tid) * chunk, end = min(blocks, start + chunk);
+  uint local_sum = 0u;
+  for (int b = start; b < end; ++b) local_sum += counts[b];
+  s_tot[tid] = local_sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int off = 1; off < 256; off <<= 1) {
+    const uint prev = int(tid) >= off ? s_tot[tid - off] : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_tot[tid] += prev;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  uint run_sum = s_tot[tid] - local_sum;
+  for (int b = start; b < end; ++b) {
+    const uint c = counts[b];
+    counts[b] = run_sum;
+    run_sum += c;
+  }
+  if (tid == 255) counts[blocks] = s_tot[255];
+}
+
+kernel void k_select_write_blk(device const float* v [[buffer(0)]], constant int& n [[buffer(1)]],
+                               constant int& mode [[buffer(2)]], constant float& th [[buffer(3)]],
+                               device const uint* offsets [[buffer(4)]], constant uint& limit [[buffer(5)]],
+                               device int* out [[buffer(6)]], uint tg_id [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+  const uint base = offsets[tg_id];
+  if (base >= limit) return;
+  const int idx = int(tg_id) * kScanBlock + int(tid);
+  const uint hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  const uint sg_rank = simd_prefix_exclusive_sum(hit);
+  const uint sg_tot = simd_sum(hit);
+  threadgroup uint sg_totals[8];
+  if (lane == 0) sg_totals[sg] = sg_tot;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint sg_off = 0u;
+  for (uint s = 0; s < sg; ++s) sg_off += sg_totals[s];
+  if (hit) {
+    const uint pos = base + sg_off + sg_rank;
+    if (pos < limit) out[pos] = idx;
+  }
+}
+
+// Device-driven radix select: state[0]=prefix, state[1]=mask, state[2]=remaining, state[3]=above, state[4]=kept.
+kernel void k_radix_init(device uint* state [[buffer(0)]], constant uint& best [[buffer(1)]],
+                         device const uint* total_ptr [[buffer(2)]], constant int& clamp_total [[buffer(3)]],
+                         uint gid [[thread_position_in_grid]]) {
+  if (gid == 0) {
+    const uint kept = clamp_total ? min(best, total_ptr[0]) : best;
+    state[0] = 0u;
+    state[1] = 0u;
+    state[2] = kept;
+    state[3] = 0u;
+    state[4] = kept;
+  }
+}
+
+kernel void k_histogram_dev(device const float* v [[buffer(0)]], constant int& n [[buffer(1)]],
+                            constant int& shift [[buffer(2)]], device const uint* state [[buffer(3)]],
+                            device atomic_uint* hist [[buffer(4)]], uint tg_id [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+  if (state[4] == 0u) return;
+  threadgroup atomic_uint s_zero;
+  if (tid == 0) atomic_store_explicit(&s_zero, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint prefix = state[0], mask = state[1];
+  const int base = int(tg_id) * 1024 + int(tid);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = base + k * 256;
+    if (i < n) {
+      const uint bits = as_type<uint>(v[i]);
+      if ((bits & mask) == prefix) {
+        const uint bin = (bits >> shift) & 65535u;
+        if (bin == 0u) atomic_fetch_add_explicit(&s_zero, 1u, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    const uint z = atomic_load_explicit(&s_zero, memory_order_relaxed);
+    if (z > 0u) atomic_fetch_add_explicit(&hist[0], z, memory_order_relaxed);
+  }
+}
+
+kernel void k_radix_step(device const uint* hist [[buffer(0)]], device uint* state [[buffer(1)]],
+                         constant int& shift [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+  if (state[4] == 0u) return;
+  threadgroup uint s_blk[256];
+  const uint grp = 255u - tid;
+  const uint b0 = grp * 256u;
+  uint sum = 0u;
+  for (uint k = 0u; k < 256u; ++k) sum += hist[b0 + k];
+  s_blk[tid] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint rem = state[2];
+    uint g = 0u;
+    while (g < 255u && s_blk[g] < rem) {
+      rem -= s_blk[g];
+      ++g;
+    }
+    const uint tgrp = 255u - g;
+    const uint lo = tgrp * 256u;
+    uint bin = lo + 255u;
+    while (bin > lo && hist[bin] < rem) {
+      rem -= hist[bin];
+      --bin;
+    }
+    state[0] |= (bin << shift);
+    state[1] |= (65535u << shift);
+    state[2] = rem;
+    state[3] = state[4] - rem;
+  }
+}
+
+kernel void k_select_count_blk_dev(device const float* v [[buffer(0)]], constant int& n [[buffer(1)]],
+                                   constant int& mode [[buffer(2)]], device const uint* state [[buffer(3)]],
+                                   device uint* counts [[buffer(4)]], uint tg_id [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+  if (state[4] == 0u) return;
+  const int idx = int(tg_id) * kScanBlock + int(tid);
+  const float th = as_type<float>(state[0]);
+  const uint hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  const uint ssum = simd_sum(hit);
+  threadgroup uint sg_sums[8];
+  if (lane == 0) sg_sums[sg] = ssum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint total = 0u;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) total += sg_sums[s];
+    counts[tg_id] = total;
+  }
+}
+
+kernel void k_select_write_blk_dev(device const float* v [[buffer(0)]], constant int& n [[buffer(1)]],
+                                   constant int& mode [[buffer(2)]], device const uint* offsets [[buffer(3)]],
+                                   device const uint* state [[buffer(4)]], device int* out [[buffer(5)]],
+                                   uint tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  if (state[4] == 0u) return;
+  const uint limit = mode == kGreater ? state[3] : state[2];
+  const uint base = offsets[tg_id];
+  if (base >= limit) return;
+  const int out_off = mode == kGreater ? 0 : int(state[3]);
+  const int idx = int(tg_id) * kScanBlock + int(tid);
+  const float th = as_type<float>(state[0]);
+  const uint hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  const uint sg_rank = simd_prefix_exclusive_sum(hit);
+  const uint sg_tot = simd_sum(hit);
+  threadgroup uint sg_totals[8];
+  if (lane == 0) sg_totals[sg] = sg_tot;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint sg_off = 0u;
+  for (uint s = 0; s < sg; ++s) sg_off += sg_totals[s];
+  if (hit) {
+    const uint pos = base + sg_off + sg_rank;
+    if (pos < limit) out[out_off + int(pos)] = idx;
+  }
+}
+
+// Threadgroup-tiled rank sort (256-thread blocks): loads idx/v into threadgroup memory once per tile
+// instead of k random gathers per thread. Reads k = int(state[4]).
+kernel void k_rank_sort_dev(device const float* v [[buffer(0)]], device const int* idx [[buffer(1)]],
+                            device const uint* state [[buffer(2)]], device int* sorted [[buffer(3)]],
+                            uint tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int k = int(state[4]);
+  if (k <= 0) return;
+  threadgroup int s_id[256];
+  threadgroup float s_val[256];
+  const int i = int(tg_id) * 256 + int(tid);
+  const bool active = i < k;
+  const int id = active ? idx[i] : 0;
+  const float vi = active ? v[id] : 0.0f;
+  int rank = 0;
+  for (int base = 0; base < k; base += 256) {
+    const int j = base + int(tid);
+    if (j < k) {
+      const int jd = idx[j];
+      s_id[tid] = jd;
+      s_val[tid] = v[jd];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active) {
+      const int cnt = min(256, k - base);
+      for (int q = 0; q < cnt; ++q) {
+        const float vj = s_val[q];
+        const int jd = s_id[q];
+        rank += (vj > vi || (vj == vi && jd < id)) ? 1 : 0;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (active) sorted[rank] = id;
 }
 
 // Soft-argmax refinement in a 5x5 window (temperature 0.1); outside the map counts as score 0.
@@ -768,6 +2502,239 @@ kernel void k_normalize_rows(device float* desc [[buffer(0)]], constant int& n [
   for (int j = 0; j < dim; ++j) d[j] /= norm;
 }
 
+// SIMD-group parallel L2 row normalization (1 SIMD group = 32 threads per keypoint, coalesced).
+// When use_state != 0, reads keypoint count from state[4].
+kernel void k_normalize_rows_simd(device float* desc [[buffer(0)]], constant int& n_const [[buffer(1)]],
+                                  device const uint* state [[buffer(2)]], constant int& use_state [[buffer(3)]],
+                                  constant int& dim [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+  const int n = use_state ? int(state[4]) : n_const;
+  const int i = int(gid >> 5), lane = int(gid & 31u);
+  if (i >= n) return;
+  device float* d = desc + size_t(i) * dim;
+  float sum = 0.0f;
+  for (int j = lane; j < dim; j += 32) {
+    const float v = d[j];
+    sum += v * v;
+  }
+  sum = simd_sum(sum);
+  const float norm = fmax(precise::sqrt(sum), 1e-12f);
+  for (int j = lane; j < dim; j += 32) d[j] /= norm;
+}
+
+// Threadgroup-tiled float32 GEMM: C[M][N] = A[M][K] * B[K][N] (+ bias), optional SELU activation.
+// Threadgroup: (16, 16) = 256 threads; tile: 32x32 outputs (2x2 per thread), BK = 16.
+// Used for SDDH offset0, sf ([n*M, C] * [C, C], Selu=true), and aggregate ([n, M*C] * [M*C, dim], Selu=false).
+template <bool Selu>
+kernel void k_sddh_gemm(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]],
+                        device const float* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                        constant int& M [[buffer(4)]], constant int& N [[buffer(5)]], constant int& K [[buffer(6)]],
+                        device float* C [[buffer(7)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                        uint3 lid [[thread_position_in_threadgroup]]) {
+  threadgroup float sA[32][17];
+  threadgroup float sB[16][33];
+
+  const int tx = int(lid.x), ty = int(lid.y);
+  const int row0 = int(tg_id.y) * 32 + ty * 2;
+  const int col0 = int(tg_id.x) * 32 + tx * 2;
+  float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int k_a = k0 + tx;
+    sA[ty * 2][tx] = (row0 < M && k_a < K) ? A[size_t(row0) * K + k_a] : 0.0f;
+    sA[ty * 2 + 1][tx] = (row0 + 1 < M && k_a < K) ? A[size_t(row0 + 1) * K + k_a] : 0.0f;
+    const int k_b = k0 + ty;
+    sB[ty][tx * 2] = (k_b < K && col0 < N) ? B[size_t(k_b) * N + col0] : 0.0f;
+    sB[ty][tx * 2 + 1] = (k_b < K && col0 + 1 < N) ? B[size_t(k_b) * N + col0 + 1] : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const float a0 = sA[ty * 2][k], a1 = sA[ty * 2 + 1][k];
+      const float b0 = sB[k][tx * 2], b1 = sB[k][tx * 2 + 1];
+      JKP_MAC(c00, a0, b0);
+      JKP_MAC(c01, a0, b1);
+      JKP_MAC(c10, a1, b0);
+      JKP_MAC(c11, a1, b1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (has_bias) {
+    const float b0 = col0 < N ? bias[col0] : 0.0f;
+    const float b1 = col0 + 1 < N ? bias[col0 + 1] : 0.0f;
+    c00 += b0; c10 += b0;
+    c01 += b1; c11 += b1;
+  }
+  if (Selu) {
+    c00 = selu(c00);
+    c01 = selu(c01);
+    c10 = selu(c10);
+    c11 = selu(c11);
+  }
+  if (row0 < M && col0 < N) C[size_t(row0) * N + col0] = c00;
+  if (row0 < M && col0 + 1 < N) C[size_t(row0) * N + col0 + 1] = c01;
+  if (row0 + 1 < M && col0 < N) C[size_t(row0 + 1) * N + col0] = c10;
+  if (row0 + 1 < M && col0 + 1 < N) C[size_t(row0 + 1) * N + col0 + 1] = c11;
+}
+template [[host_name("k_sddh_gemm_selu")]] kernel void k_sddh_gemm<true>(
+    device const float*, device const float*, device const float*, constant int&, constant int&, constant int&,
+    constant int&, device float*, uint3, uint3);
+template [[host_name("k_sddh_gemm_none")]] kernel void k_sddh_gemm<false>(
+    device const float*, device const float*, device const float*, constant int&, constant int&, constant int&,
+    constant int&, device float*, uint3, uint3);
+
+#ifdef JKP_SIMDGROUP_MATRIX
+// Apple Silicon simdgroup_float8x8 GEMM: C[M][N] = A[M][K] * B[K][N] (+ bias) (full FP32).
+// Threadgroup: 128 threads = 4 SIMD groups (2x2); tile: 32x32 outputs (16x16 per SIMD group), BK = 16.
+template <bool Selu>
+kernel void k_sddh_gemm_sgemm(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]],
+                              device const float* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                              constant int& M [[buffer(4)]], constant int& N [[buffer(5)]], constant int& K [[buffer(6)]],
+                              device float* C [[buffer(7)]], uint3 tg_id [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sA[32][16];
+  threadgroup float sB[16][32];
+  threadgroup float sC[32][32];
+
+  const int m0 = int(tg_id.y) * 32, n0 = int(tg_id.x) * 32;
+  const int sg_r = int(sg >> 1) * 16, sg_c = int(sg & 1u) * 16;
+
+  simdgroup_float8x8 acc[2][2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    for (int idx = int(tid); idx < 32 * 16; idx += 128) {
+      const int k = idx & 15, r = idx >> 4;
+      sA[r][k] = (m0 + r < M && k0 + k < K) ? A[size_t(m0 + r) * K + k0 + k] : 0.0f;
+    }
+    for (int idx = int(tid); idx < 16 * 32; idx += 128) {
+      const int c = idx & 31, k = idx >> 5;
+      sB[k][c] = (k0 + k < K && n0 + c < N) ? B[size_t(k0 + k) * N + n0 + c] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ks = 0; ks < 16; ks += 8) {
+      simdgroup_float8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, &sA[sg_r][ks], 16);
+      simdgroup_load(a1, &sA[sg_r + 8][ks], 16);
+      simdgroup_load(b0, &sB[ks][sg_c], 32);
+      simdgroup_load(b1, &sB[ks][sg_c + 8], 32);
+      simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+      simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+      simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+      simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc[0][0], &sC[sg_r][sg_c], 32);
+  simdgroup_store(acc[0][1], &sC[sg_r][sg_c + 8], 32);
+  simdgroup_store(acc[1][0], &sC[sg_r + 8][sg_c], 32);
+  simdgroup_store(acc[1][1], &sC[sg_r + 8][sg_c + 8], 32);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int idx = int(tid); idx < 32 * 32; idx += 128) {
+    const int c = idx & 31, r = idx >> 5;
+    if (m0 + r < M && n0 + c < N) {
+      float v = sC[r][c] + (has_bias ? bias[n0 + c] : 0.0f);
+      if (Selu) v = selu(v);
+      C[size_t(m0 + r) * N + n0 + c] = v;
+    }
+  }
+}
+template [[host_name("k_sddh_gemm_sgemm_selu")]] kernel void k_sddh_gemm_sgemm<true>(
+    device const float*, device const float*, device const float*, constant int&, constant int&, constant int&,
+    constant int&, device float*, uint3, uint, uint);
+template [[host_name("k_sddh_gemm_sgemm_none")]] kernel void k_sddh_gemm_sgemm<false>(
+    device const float*, device const float*, device const float*, constant int&, constant int&, constant int&,
+    constant int&, device float*, uint3, uint, uint);
+#endif
+
+// SIMD-group parallel normalized KxK patch on the 4x32=128ch ALIKED pyramid (direct CHW, zero spills!).
+// 1 SIMD group (32 lanes) per (keypoint, patch pixel); lane owns ch = lane in each of the 4 parts.
+kernel void k_sddh_patch_pyramid_chw32(device const real* p0 [[buffer(0)]], device const real* p1 [[buffer(1)]],
+                                       device const real* p2 [[buffer(2)]], device const real* p3 [[buffer(3)]],
+                                       constant PyramidArgs& a [[buffer(4)]], constant int& h [[buffer(5)]],
+                                       constant int& w [[buffer(6)]], device const float* xy_norm [[buffer(7)]],
+                                       constant int& n [[buffer(8)]], constant int& K [[buffer(9)]],
+                                       device float* patch [[buffer(10)]], uint gid [[thread_position_in_grid]]) {
+  const int t = int(gid >> 5), lane = int(gid & 31u), kk = K * K;
+  if (t >= n * kk) return;
+  const int i = t / kk, q = t % kk, lo = (K - 1) / 2;
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * float(w - 1);
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * float(h - 1);
+  const int px = int(kx) - lo + q % K, py = int(ky) - lo + q / K;
+  device float* out = patch + size_t(t) * 128;
+  if (px < 0 || px >= w || py < 0 || py >= h) {
+    out[lane] = 0.0f;
+    out[32 + lane] = 0.0f;
+    out[64 + lane] = 0.0f;
+    out[96 + lane] = 0.0f;
+    return;
+  }
+  const int X = px + a.left, Y = py + a.top;
+  const float v0 = part_value(p0, a, 0, lane, part_taps(a, 0, X, Y));
+  const float v1 = part_value(p1, a, 1, lane, part_taps(a, 1, X, Y));
+  const float v2 = part_value(p2, a, 2, lane, part_taps(a, 2, X, Y));
+  const float v3 = part_value(p3, a, 3, lane, part_taps(a, 3, X, Y));
+  const float my_norm = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+  const float norm = fmax(precise::sqrt(simd_sum(my_norm)), 1e-12f);
+  out[lane] = v0 / norm;
+  out[32 + lane] = v1 / norm;
+  out[64 + lane] = v2 / norm;
+  out[96 + lane] = v3 / norm;
+}
+
+// SIMD-group parallel bilinear sample on the 4x32=128ch ALIKED pyramid (direct CHW, zero spills!).
+// 1 SIMD group (32 lanes) per (keypoint, sample position m).
+kernel void k_sddh_sample_pyramid_chw32(device const real* p0 [[buffer(0)]], device const real* p1 [[buffer(1)]],
+                                        device const real* p2 [[buffer(2)]], device const real* p3 [[buffer(3)]],
+                                        constant PyramidArgs& a [[buffer(4)]], constant int& h [[buffer(5)]],
+                                        constant int& w [[buffer(6)]], device const float* xy_norm [[buffer(7)]],
+                                        device const float* o1 [[buffer(8)]], constant int& n [[buffer(9)]],
+                                        constant int& M [[buffer(10)]], device float* sampled [[buffer(11)]],
+                                        uint gid [[thread_position_in_grid]]) {
+  const int t = int(gid >> 5), lane = int(gid & 31u);
+  if (t >= n * M) return;
+  const int i = t / M, m = t % M;
+  const float wh[2] = {float(w - 1), float(h - 1)};
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * wh[0];
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1];
+  device const float* off = o1 + size_t(i) * 2 * M;
+  float gx = 2.0f * (kx + off[m]) / wh[0] - 1.0f, gy = 2.0f * (ky + off[M + m]) / wh[1] - 1.0f;
+  gx = ((gx + 1.0f) / 2.0f) * wh[0], gy = ((gy + 1.0f) / 2.0f) * wh[1];
+  int bi[4];
+  float bw[4];
+  bilinear_setup(gx, gy, w, h, bi, bw);
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float wk = bw[k];
+    if (wk == 0.0f) continue;
+    const int X = bi[k] % w + a.left, Y = bi[k] / w + a.top;
+    const float v0 = part_value(p0, a, 0, lane, part_taps(a, 0, X, Y));
+    const float v1 = part_value(p1, a, 1, lane, part_taps(a, 1, X, Y));
+    const float v2 = part_value(p2, a, 2, lane, part_taps(a, 2, X, Y));
+    const float v3 = part_value(p3, a, 3, lane, part_taps(a, 3, X, Y));
+    const float my_norm = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    const float norm = fmax(precise::sqrt(simd_sum(my_norm)), 1e-12f);
+    a0 += wk * (v0 / norm);
+    a1 += wk * (v1 / norm);
+    a2 += wk * (v2 / norm);
+    a3 += wk * (v3 / norm);
+  }
+  device float* out = sampled + size_t(t) * 128;
+  out[lane] = a0;
+  out[32 + lane] = a1;
+  out[64 + lane] = a2;
+  out[96 + lane] = a3;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Descriptor head on a pyramid: the feature map is the L2-normalized pyramid, cropped to w x h at
 // (a.left, a.top). These kernels normalize only the pixels the keypoints touch; they replace
@@ -788,12 +2755,16 @@ kernel void k_sddh_patch_pyramid(device const real* p0 [[buffer(0)]], device con
   const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * float(w - 1);
   const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * float(h - 1);
   const int px = int(kx) - lo + q % K, py = int(ky) - lo + q / K;  // truncation
-  if (px < 0 || px >= w || py < 0 || py >= h) return;
+  device float* out = patch + size_t(t) * (a.c[0] + a.c[1] + a.c[2] + a.c[3]);
+  if (px < 0 || px >= w || py < 0 || py >= h) {
+    const int c = a.c[0] + a.c[1] + a.c[2] + a.c[3];
+    for (int ch = 0; ch < c; ++ch) out[ch] = 0.0f;
+    return;
+  }
   const int X = px + a.left, Y = py + a.top;
   Taps taps[4];
   for (int p = 0; p < 4; ++p) taps[p] = part_taps(a, p, X, Y);
   const float norm = pyramid_norm(p0, p1, p2, p3, a, taps);
-  device float* out = patch + size_t(t) * (a.c[0] + a.c[1] + a.c[2] + a.c[3]);
   for (int ch = 0; ch < a.c[0]; ++ch) *out++ = part_value(p0, a, 0, ch, taps[0]) / norm;
   for (int ch = 0; ch < a.c[1]; ++ch) *out++ = part_value(p1, a, 1, ch, taps[1]) / norm;
   for (int ch = 0; ch < a.c[2]; ++ch) *out++ = part_value(p2, a, 2, ch, taps[2]) / norm;
@@ -895,7 +2866,6 @@ kernel void k_normalize(device const real* x [[buffer(0)]], constant int& c [[bu
 }
 
 // Mirror padding by p on every side, without repeating the border pixel (PyTorch "reflect").
-inline int mirror(int i, int n) { return i < 0 ? -i : (i >= n ? 2 * (n - 1) - i : i); }
 kernel void k_pad_reflect(device const real* src [[buffer(0)]], constant int& c [[buffer(1)]], constant int& h [[buffer(2)]],
                           constant int& w [[buffer(3)]], constant int& p [[buffer(4)]], device real* dst [[buffer(5)]],
                           uint gid [[thread_position_in_grid]]) {
@@ -960,6 +2930,95 @@ kernel void k_softmax_prob(device const real* l [[buffer(0)]], constant int& n [
   prob[i] = precise::exp(float(l[i]) - stats[0]) / stats[1];
 }
 
+// Coalesced 256-thread block reductions for RaCo softmax (1024 elements/block, 4/thread).
+kernel void k_softmax_block_max_blk(device const real* l [[buffer(0)]], constant int& n [[buffer(1)]],
+                                    device float* partial [[buffer(2)]], uint tg_id [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+  const int base = int(tg_id) * 1024 + int(tid);
+  float m = -INFINITY;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = base + k * 256;
+    if (i < n) m = fmax(m, float(l[i]));
+  }
+  m = simd_max(m);
+  threadgroup float sg_max[8];
+  if (lane == 0) sg_max[sg] = m;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float r = sg_max[0];
+#pragma unroll
+    for (int s = 1; s < 8; ++s) r = fmax(r, sg_max[s]);
+    partial[tg_id] = r;
+  }
+}
+
+kernel void k_softmax_max_blk(device const float* partial [[buffer(0)]], constant int& blocks [[buffer(1)]],
+                              device float* stats [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  float m = -INFINITY;
+  for (int b = int(tid); b < blocks; b += 256) m = fmax(m, partial[b]);
+  m = simd_max(m);
+  threadgroup float sg_max[8];
+  if (lane == 0) sg_max[sg] = m;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float r = sg_max[0];
+#pragma unroll
+    for (int s = 1; s < 8; ++s) r = fmax(r, sg_max[s]);
+    stats[0] = r;
+  }
+}
+
+kernel void k_softmax_block_sum_blk(device const real* l [[buffer(0)]], constant int& n [[buffer(1)]],
+                                    device const float* stats [[buffer(2)]], device float* partial [[buffer(3)]],
+                                    uint tg_id [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+  const float m = stats[0];
+  const int base = int(tg_id) * 1024 + int(tid);
+  float sum = 0.0f, comp = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = base + k * 256;
+    if (i < n) {
+      const float y = precise::exp(float(l[i]) - m) - comp, t = sum + y;
+      comp = (t - sum) - y;
+      sum = t;
+    }
+  }
+  threadgroup float s_sum[256];
+  s_sum[tid] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int s = 128; s > 0; s >>= 1) {
+    if (int(tid) < s) s_sum[tid] += s_sum[tid + s];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0) partial[tg_id] = s_sum[0];
+}
+
+kernel void k_softmax_sum_blk(device const float* partial [[buffer(0)]], constant int& blocks [[buffer(1)]],
+                              device float* stats [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+  float sum = 0.0f, comp = 0.0f;
+  for (int b = int(tid); b < blocks; b += 256) {
+    const float y = partial[b] - comp, t = sum + y;
+    comp = (t - sum) - y;
+    sum = t;
+  }
+  threadgroup float s_sum[256];
+  s_sum[tid] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float tot = 0.0f, tc = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+      const float y = s_sum[i] - tc, t = tot + y;
+      tc = (t - tot) - y;
+      tot = t;
+    }
+    stats[1] = tot;
+  }
+}
+
 // nms = probability where it equals the maximum of its window, zero elsewhere (no border exclusion).
 // Probabilities below FLT_MIN are not maxima, as on the CPU: the GPU may flush them to zero.
 kernel void k_raco_nms(device const float* prob [[buffer(0)]], device const float* pooled [[buffer(1)]],
@@ -984,12 +3043,12 @@ kernel void k_raco_refine(device const real* logits [[buffer(0)]], device const 
                           device const real* ranker [[buffer(2)]], device const real* chol [[buffer(3)]],
                           constant int& has_ranker [[buffer(4)]], constant int& has_chol [[buffer(5)]],
                           constant int& w [[buffer(6)]], constant int& h [[buffer(7)]], device const int* idx [[buffer(8)]],
-                          constant int& n [[buffer(9)]], constant int& k [[buffer(10)]], constant float& temperature [[buffer(11)]],
-                          device float* xy_out [[buffer(12)]], device float* score [[buffer(13)]],
-                          device float* rank [[buffer(14)]], device float* chol_out [[buffer(15)]],
-                          uint gid [[thread_position_in_grid]]) {
+                          device const uint* state [[buffer(9)]], constant int& k [[buffer(10)]],
+                          constant float& temperature [[buffer(11)]], device float* xy_out [[buffer(12)]],
+                          device float* score [[buffer(13)]], device float* rank [[buffer(14)]],
+                          device float* chol_out [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
   int i = int(gid);
-  if (i >= n) return;
+  if (i >= int(state[4])) return;
   const int r = k / 2, x = idx[i] % w, y = idx[i] / w;
   float patch[81], max_v = -INFINITY;
   for (int dy = -r; dy <= r; ++dy)
@@ -1097,6 +3156,58 @@ kernel void k_moments_total(device const float* partial [[buffer(0)]], constant 
     sum = t;
   }
   stats[slot] = sum;
+}
+
+// Coalesced 256-thread block reduction for XFeat gray_instance_norm (1024 elements/block, 4/thread).
+kernel void k_moments_block_blk(device const float* v [[buffer(0)]], constant int& n [[buffer(1)]],
+                                device const float* stats [[buffer(2)]], constant int& mode [[buffer(3)]],
+                                device float* partial [[buffer(4)]], uint tg_id [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  const float mean = mode ? stats[0] / float(n) : 0.0f;
+  const int base = int(tg_id) * 1024 + int(tid);
+  float sum = 0.0f, comp = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = base + k * 256;
+    if (i < n) {
+      const float d = v[i] - mean;
+      const float val = mode ? d * d : v[i];
+      const float y = val - comp, t = sum + y;
+      comp = (t - sum) - y;
+      sum = t;
+    }
+  }
+  threadgroup float s_sum[256];
+  s_sum[tid] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int s = 128; s > 0; s >>= 1) {
+    if (int(tid) < s) s_sum[tid] += s_sum[tid + s];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0) partial[tg_id] = s_sum[0];
+}
+
+kernel void k_moments_total_blk(device const float* partial [[buffer(0)]], constant int& blocks [[buffer(1)]],
+                                constant int& slot [[buffer(2)]], device float* stats [[buffer(3)]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  float sum = 0.0f, comp = 0.0f;
+  for (int b = int(tid); b < blocks; b += 256) {
+    const float y = partial[b] - comp, t = sum + y;
+    comp = (t - sum) - y;
+    sum = t;
+  }
+  threadgroup float s_sum[256];
+  s_sum[tid] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float tot = 0.0f, tc = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+      const float y = s_sum[i] - tc, t = tot + y;
+      tc = (t - tot) - y;
+      tot = t;
+    }
+    stats[slot] = tot;
+  }
 }
 // g * invstd - mean * invstd, invstd = 1 / sqrt(var + 1e-5) (biased variance), as PyTorch's batch norm.
 kernel void k_instance_norm(device const float* g [[buffer(0)]], constant int& n [[buffer(1)]],
@@ -1219,9 +3330,10 @@ inline void cubic_coeffs(float t, thread float* c) {
 kernel void k_xfeat_describe(device const real* f [[buffer(0)]], constant int& dim [[buffer(1)]],
                              constant int& h8 [[buffer(2)]], constant int& w8 [[buffer(3)]],
                              device const float* score [[buffer(4)]], device const int* idx [[buffer(5)]],
-                             constant int& n [[buffer(6)]], device float* desc [[buffer(7)]],
+                             device const uint* state [[buffer(6)]], device float* desc [[buffer(7)]],
                              device float* score_out [[buffer(8)]], device int* pix [[buffer(9)]],
                              uint gid [[thread_position_in_grid]]) {
+  const int n = int(state[4]);
   int t = int(gid);
   if (t >= n * dim) return;
   int i = t / dim, ch = t % dim, H = 8 * h8, W = 8 * w8;

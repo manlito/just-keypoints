@@ -70,6 +70,12 @@ fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
   return v;
 }
 
+fn mirror_idx(i: i32, n: i32) -> i32 {
+  if (i < 0) { return -i; }
+  if (i >= n) { return 2 * (n - 1) - i; }
+  return i;
+}
+
 // Bilinear sample with zeros outside the map (PyTorch grid_sample, padding_mode = zeros): four indices
 // into a plane and their weights; corners outside the map get index 0 and weight 0.
 struct Bilinear {
@@ -112,7 +118,7 @@ fn bilinear_zero() -> Bilinear {
 // ---------------------------------------------------------------------------------------------
 
 //@kernel k_image
-// 8-bit pixels, read from 32-bit words.
+// 8-bit pixels, read from 32-bit words. One thread per output pixel (writes all 3 channels).
 @group(0) @binding(1) var<storage, read> src: array<u32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<real>;
 fn run(i: i32) {
@@ -121,14 +127,26 @@ fn run(i: i32) {
   let w = pi(2u);
   let h = pi(3u);
   let hw = h * w;
-  if (i >= 3 * hw) { return; }
-  let c = i / hw;
-  let y = (i % hw) / w;
+  if (i >= hw) { return; }
+  let y = i / w;
   let x = i % w;
-  let src_c = select(c, 0, channels == 1);
-  let b = u32(y * stride + x * channels + src_c);
-  let v = (src[b >> 2u] >> ((b & 3u) * 8u)) & 255u;
-  dst[i] = real(f32(v) / 255.0);
+  let b0 = u32(y * stride + x * channels);
+  let inv255 = 1.0 / 255.0;
+  if (channels == 1) {
+    let v = real(f32((src[b0 >> 2u] >> ((b0 & 3u) * 8u)) & 255u) * inv255);
+    dst[i] = v;
+    dst[hw + i] = v;
+    dst[2 * hw + i] = v;
+  } else {
+    let b1 = b0 + 1u;
+    let b2 = b0 + 2u;
+    let v0 = (src[b0 >> 2u] >> ((b0 & 3u) * 8u)) & 255u;
+    let v1 = (src[b1 >> 2u] >> ((b1 & 3u) * 8u)) & 255u;
+    let v2 = (src[b2 >> 2u] >> ((b2 & 3u) * 8u)) & 255u;
+    dst[i] = real(f32(v0) * inv255);
+    dst[hw + i] = real(f32(v1) * inv255);
+    dst[2 * hw + i] = real(f32(v2) * inv255);
+  }
 }
 
 //@kernel k_pad_replicate
@@ -257,6 +275,248 @@ fn run(i: i32) {
   }
   for (var t = 0; t < $T; t++) {
     if (oc0 + t < cout) { out[(oc0 + t) * hw + pix] = $O(activate(acc[t / 4][t % 4], act)); }
+  }
+}
+
+//@kernel k_conv3x3_smem
+//@entry
+// Shared-memory tiled 3x3 convolution: 64x8 spatial tile (4 pixels/thread, 32x4 workgroup),
+// T output channels per thread ($T in {4, 8, 16}), 4 input channels per tile.
+// Precomputes per-thread tile offsets once outside the ic loop; shares middle rows across 2y/2y+1.
+// $R = 0: zero padding; $R = 1: reflect padding. Workgroup storage <= 12,864 bytes (< 16 KB).
+@group(0) @binding(1) var<storage, read> x: array<real>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<real>>;
+@group(0) @binding(3) var<storage, read> bias: array<real>;
+@group(0) @binding(4) var<storage, read_write> out: array<$O>;
+var<workgroup> s_in: array<f32, 2640>;
+var<workgroup> s_w: array<vec4<f32>, 36 * $T4>;
+@compute @workgroup_size(32, 4, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let has_bias = pi(0u);
+  let cin = pi(1u);
+  let cout = pi(2u);
+  let h = pi(3u);
+  let w = pi(4u);
+  let act = pi(5u);
+  let hw = h * w;
+  let blocks = (cout + $T - 1) / $T;
+  let ob = i32(wg.z);
+  let oc0 = ob * $T;
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let tid = ty * 32 + tx;
+  let x0 = i32(wg.x) * 64;
+  let y0 = i32(wg.y) * 8;
+
+  // Precompute the 6 (660 / 128) spatial input offsets per thread once outside the ic loop.
+  var l_off: array<i32, 6>;
+  var l_ok: array<bool, 6>;
+  for (var k = 0; k < 6; k++) {
+    let idx = tid + k * 128;
+    if (idx < 660) {
+      let ly = idx / 66;
+      let lx = idx - ly * 66;
+      let ry = y0 + ly - 1;
+      let rx = x0 + lx - 1;
+      if ($R == 1) {
+        l_off[k] = mirror_idx(ry, h) * w + mirror_idx(rx, w);
+        l_ok[k] = true;
+      } else {
+        let ok = ry >= 0 && ry < h && rx >= 0 && rx < w;
+        l_ok[k] = ok;
+        l_off[k] = select(0, ry * w + rx, ok);
+      }
+    } else {
+      l_off[k] = 0;
+      l_ok[k] = false;
+    }
+  }
+
+  var acc00: array<vec4<f32>, $T4>;
+  var acc01: array<vec4<f32>, $T4>;
+  var acc10: array<vec4<f32>, $T4>;
+  var acc11: array<vec4<f32>, $T4>;
+  for (var t = 0; t < $T; t++) {
+    var b = 0.0;
+    if (has_bias != 0 && oc0 + t < cout) { b = f32(bias[oc0 + t]); }
+    acc00[t / 4][t % 4] = b;
+    acc01[t / 4][t % 4] = b;
+    acc10[t / 4][t % 4] = b;
+    acc11[t / 4][t % 4] = b;
+  }
+
+  for (var ic0 = 0; ic0 < cin; ic0 += 4) {
+    let nch = min(4, cin - ic0);
+    for (var ch = 0; ch < nch; ch++) {
+      let cbase = (ic0 + ch) * hw;
+      let sbase = ch * 660;
+      for (var k = 0; k < 6; k++) {
+        let idx = tid + k * 128;
+        if (idx < 660) {
+          s_in[sbase + idx] = select(0.0, f32(x[cbase + l_off[k]]), l_ok[k]);
+        }
+      }
+    }
+    let w_total = nch * 9 * $T4;
+    for (var idx = tid; idx < w_total; idx += 128) {
+      let tap = idx / $T4;
+      let q = idx % $T4;
+      let ic = ic0 + tap / 9;
+      s_w[idx] = vec4<f32>(weight[((ic * 9 + tap % 9) * blocks + ob) * $T4 + q]);
+    }
+    workgroupBarrier();
+
+    for (var ch = 0; ch < nch; ch++) {
+      let base = ch * 660 + (2 * ty) * 66 + tx;
+      let wbase = ch * 9 * $T4;
+      for (var kx = 0; kx < 3; kx++) {
+        let r0 = base + kx;
+        let u0 = vec4<f32>(s_in[r0]);
+        let u1 = vec4<f32>(s_in[r0 + 66]);
+        let u2 = vec4<f32>(s_in[r0 + 132]);
+        let u3 = vec4<f32>(s_in[r0 + 198]);
+        let v0 = vec4<f32>(s_in[r0 + 32]);
+        let v1 = vec4<f32>(s_in[r0 + 98]);
+        let v2 = vec4<f32>(s_in[r0 + 164]);
+        let v3 = vec4<f32>(s_in[r0 + 230]);
+        let wp0 = wbase + kx * $T4;
+        let wp1 = wp0 + 3 * $T4;
+        let wp2 = wp0 + 6 * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let w0 = s_w[wp0 + q];
+          acc00[q] = mac(acc00[q], w0, u0);
+          acc01[q] = mac(acc01[q], w0, v0);
+          acc10[q] = mac(acc10[q], w0, u1);
+          acc11[q] = mac(acc11[q], w0, v1);
+          let w1 = s_w[wp1 + q];
+          acc00[q] = mac(acc00[q], w1, u1);
+          acc01[q] = mac(acc01[q], w1, v1);
+          acc10[q] = mac(acc10[q], w1, u2);
+          acc11[q] = mac(acc11[q], w1, v2);
+          let w2 = s_w[wp2 + q];
+          acc00[q] = mac(acc00[q], w2, u2);
+          acc01[q] = mac(acc01[q], w2, v2);
+          acc10[q] = mac(acc10[q], w2, u3);
+          acc11[q] = mac(acc11[q], w2, v3);
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+
+  let y_a = y0 + 2 * ty;
+  let y_b = y_a + 1;
+  let px0 = x0 + tx;
+  let px1 = px0 + 32;
+  if (y_a < h) {
+    if (px0 < w) {
+      let pix = y_a * w + px0;
+      for (var t = 0; t < $T; t++) {
+        if (oc0 + t < cout) { out[(oc0 + t) * hw + pix] = $O(activate(acc00[t / 4][t % 4], act)); }
+      }
+    }
+    if (px1 < w) {
+      let pix = y_a * w + px1;
+      for (var t = 0; t < $T; t++) {
+        if (oc0 + t < cout) { out[(oc0 + t) * hw + pix] = $O(activate(acc01[t / 4][t % 4], act)); }
+      }
+    }
+  }
+  if (y_b < h) {
+    if (px0 < w) {
+      let pix = y_b * w + px0;
+      for (var t = 0; t < $T; t++) {
+        if (oc0 + t < cout) { out[(oc0 + t) * hw + pix] = $O(activate(acc10[t / 4][t % 4], act)); }
+      }
+    }
+    if (px1 < w) {
+      let pix = y_b * w + px1;
+      for (var t = 0; t < $T; t++) {
+        if (oc0 + t < cout) { out[(oc0 + t) * hw + pix] = $O(activate(acc11[t / 4][t % 4], act)); }
+      }
+    }
+  }
+}
+
+//@kernel k_conv1x1_smem
+//@entry
+// Shared-weight 1x1 convolution (also used for deform_sum): 512 pixels/workgroup (2 pixels/thread),
+// T output channels per thread ($T in {4, 8, 16}), 32 input channels per tile.
+// Workgroup storage: 32 * $T4 * 16 <= 2,048 bytes.
+@group(0) @binding(1) var<storage, read> x: array<real>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<real>>;
+@group(0) @binding(3) var<storage, read> bias: array<real>;
+@group(0) @binding(4) var<storage, read_write> out: array<$O>;
+var<workgroup> s_w: array<vec4<f32>, 32 * $T4>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let has_bias = pi(0u);
+  let cin = pi(1u);
+  let cout = pi(2u);
+  let hw = pi(3u);
+  let act = pi(4u);
+  let blocks = (cout + $T - 1) / $T;
+  let ob = i32(wg.y);
+  let oc0 = ob * $T;
+  let tx = i32(lid.x);
+  let p0 = i32(wg.x) * 512 + tx;
+  let p1 = p0 + 256;
+
+  var acc0: array<vec4<f32>, $T4>;
+  var acc1: array<vec4<f32>, $T4>;
+  for (var t = 0; t < $T; t++) {
+    var b = 0.0;
+    if (has_bias != 0 && oc0 + t < cout) { b = f32(bias[oc0 + t]); }
+    acc0[t / 4][t % 4] = b;
+    acc1[t / 4][t % 4] = b;
+  }
+
+  let w_total = 32 * $T4;
+  for (var ic0 = 0; ic0 < cin; ic0 += 32) {
+    for (var idx = tx; idx < w_total; idx += 256) {
+      let ch = idx / $T4;
+      let q = idx % $T4;
+      let ic = ic0 + ch;
+      if (ic < cin) {
+        s_w[idx] = vec4<f32>(weight[(ic * blocks + ob) * $T4 + q]);
+      }
+    }
+    workgroupBarrier();
+
+    let nch = min(32, cin - ic0);
+    if (p1 < hw) {
+      for (var ch = 0; ch < nch; ch++) {
+        let base = (ic0 + ch) * hw;
+        let v0 = vec4<f32>(f32(x[base + p0]));
+        let v1 = vec4<f32>(f32(x[base + p1]));
+        let wp = ch * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    } else if (p0 < hw) {
+      for (var ch = 0; ch < nch; ch++) {
+        let v0 = vec4<f32>(f32(x[(ic0 + ch) * hw + p0]));
+        let wp = ch * $T4;
+        for (var q = 0; q < $T4; q++) {
+          acc0[q] = mac(acc0[q], s_w[wp + q], v0);
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+
+  if (p0 < hw) {
+    for (var t = 0; t < $T; t++) {
+      if (oc0 + t < cout) { out[(oc0 + t) * hw + p0] = $O(activate(acc0[t / 4][t % 4], act)); }
+    }
+  }
+  if (p1 < hw) {
+    for (var t = 0; t < $T; t++) {
+      if (oc0 + t < cout) { out[(oc0 + t) * hw + p1] = $O(activate(acc1[t / 4][t % 4], act)); }
+    }
   }
 }
 
@@ -581,6 +841,204 @@ fn run(i: i32) {
   }
 }
 
+//@kernel k_conv1x1_pyramid_smem
+//@entry
+// Shared-weight 1x1 convolution on a pyramid (<= 128 total input channels), 64x8 spatial tile
+// (2 pixels/thread, 32x8 workgroup), unrolled parts 0..3 without dynamic switch.
+// Workgroup storage: 128 * $T4 * 16 <= 8,192 bytes.
+//@use pyramid
+@group(0) @binding(5) var<storage, read> weight: array<vec4<real>>;
+@group(0) @binding(6) var<storage, read> bias: array<real>;
+@group(0) @binding(7) var<storage, read_write> out: array<$O>;
+var<workgroup> s_w: array<vec4<f32>, 128 * $T4>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let has_bias = pi(28u);
+  let cout = pi(29u);
+  let act = pi(30u);
+  let H = pa_H();
+  let W = pa_W();
+  let hw = H * W;
+  let cin = pa_channels();
+  let blocks = (cout + $T - 1) / $T;
+  let ob = i32(wg.z);
+  let oc0 = ob * $T;
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let tid = ty * 32 + tx;
+
+  let w_total = cin * $T4;
+  for (var idx = tid; idx < w_total; idx += 256) {
+    let ch = idx / $T4;
+    let q = idx % $T4;
+    s_w[idx] = vec4<f32>(weight[(ch * blocks + ob) * $T4 + q]);
+  }
+  workgroupBarrier();
+
+  let Y = i32(wg.y) * 8 + ty;
+  let X0 = i32(wg.x) * 64 + tx;
+  let X1 = X0 + 32;
+  if (Y >= H || X0 >= W) { return; }
+  let has1 = X1 < W;
+
+  var acc0: array<vec4<f32>, $T4>;
+  var acc1: array<vec4<f32>, $T4>;
+  for (var t = 0; t < $T; t++) {
+    var b = 0.0;
+    if (has_bias != 0 && oc0 + t < cout) { b = f32(bias[oc0 + t]); }
+    acc0[t / 4][t % 4] = b;
+    acc1[t / 4][t % 4] = b;
+  }
+
+  var base = 0;
+  let c0 = pa_c(0);
+  if (c0 > 0) {
+    let hw0 = pa_h(0) * pa_w(0);
+    let t0 = part_taps(0, X0, Y);
+    let t1 = part_taps(0, select(X0, X1, has1), Y);
+    if (t0.direct) {
+      for (var ch = 0; ch < c0; ch++) {
+        let pl = ch * hw0;
+        let v0 = vec4<f32>(f32(p0[pl + t0.i00]));
+        let v1 = vec4<f32>(f32(p0[pl + t1.i00]));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    } else {
+      for (var ch = 0; ch < c0; ch++) {
+        let pl = ch * hw0;
+        let v0 = vec4<f32>(t0.h0 * (t0.w0 * f32(p0[pl + t0.i00]) + t0.w1 * f32(p0[pl + t0.i01])) +
+                           t0.h1 * (t0.w0 * f32(p0[pl + t0.i10]) + t0.w1 * f32(p0[pl + t0.i11])));
+        let v1 = vec4<f32>(t1.h0 * (t1.w0 * f32(p0[pl + t1.i00]) + t1.w1 * f32(p0[pl + t1.i01])) +
+                           t1.h1 * (t1.w0 * f32(p0[pl + t1.i10]) + t1.w1 * f32(p0[pl + t1.i11])));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    }
+    base += c0;
+  }
+  let c1 = pa_c(1);
+  if (c1 > 0) {
+    let hw1 = pa_h(1) * pa_w(1);
+    let t0 = part_taps(1, X0, Y);
+    let t1 = part_taps(1, select(X0, X1, has1), Y);
+    if (t0.direct) {
+      for (var ch = 0; ch < c1; ch++) {
+        let pl = ch * hw1;
+        let v0 = vec4<f32>(f32(p1[pl + t0.i00]));
+        let v1 = vec4<f32>(f32(p1[pl + t1.i00]));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    } else {
+      for (var ch = 0; ch < c1; ch++) {
+        let pl = ch * hw1;
+        let v0 = vec4<f32>(t0.h0 * (t0.w0 * f32(p1[pl + t0.i00]) + t0.w1 * f32(p1[pl + t0.i01])) +
+                           t0.h1 * (t0.w0 * f32(p1[pl + t0.i10]) + t0.w1 * f32(p1[pl + t0.i11])));
+        let v1 = vec4<f32>(t1.h0 * (t1.w0 * f32(p1[pl + t1.i00]) + t1.w1 * f32(p1[pl + t1.i01])) +
+                           t1.h1 * (t1.w0 * f32(p1[pl + t1.i10]) + t1.w1 * f32(p1[pl + t1.i11])));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    }
+    base += c1;
+  }
+  let c2 = pa_c(2);
+  if (c2 > 0) {
+    let hw2 = pa_h(2) * pa_w(2);
+    let t0 = part_taps(2, X0, Y);
+    let t1 = part_taps(2, select(X0, X1, has1), Y);
+    if (t0.direct) {
+      for (var ch = 0; ch < c2; ch++) {
+        let pl = ch * hw2;
+        let v0 = vec4<f32>(f32(p2[pl + t0.i00]));
+        let v1 = vec4<f32>(f32(p2[pl + t1.i00]));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    } else {
+      for (var ch = 0; ch < c2; ch++) {
+        let pl = ch * hw2;
+        let v0 = vec4<f32>(t0.h0 * (t0.w0 * f32(p2[pl + t0.i00]) + t0.w1 * f32(p2[pl + t0.i01])) +
+                           t0.h1 * (t0.w0 * f32(p2[pl + t0.i10]) + t0.w1 * f32(p2[pl + t0.i11])));
+        let v1 = vec4<f32>(t1.h0 * (t1.w0 * f32(p2[pl + t1.i00]) + t1.w1 * f32(p2[pl + t1.i01])) +
+                           t1.h1 * (t1.w0 * f32(p2[pl + t1.i10]) + t1.w1 * f32(p2[pl + t1.i11])));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    }
+    base += c2;
+  }
+  let c3 = pa_c(3);
+  if (c3 > 0) {
+    let hw3 = pa_h(3) * pa_w(3);
+    let t0 = part_taps(3, X0, Y);
+    let t1 = part_taps(3, select(X0, X1, has1), Y);
+    if (t0.direct) {
+      for (var ch = 0; ch < c3; ch++) {
+        let pl = ch * hw3;
+        let v0 = vec4<f32>(f32(p3[pl + t0.i00]));
+        let v1 = vec4<f32>(f32(p3[pl + t1.i00]));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    } else {
+      for (var ch = 0; ch < c3; ch++) {
+        let pl = ch * hw3;
+        let v0 = vec4<f32>(t0.h0 * (t0.w0 * f32(p3[pl + t0.i00]) + t0.w1 * f32(p3[pl + t0.i01])) +
+                           t0.h1 * (t0.w0 * f32(p3[pl + t0.i10]) + t0.w1 * f32(p3[pl + t0.i11])));
+        let v1 = vec4<f32>(t1.h0 * (t1.w0 * f32(p3[pl + t1.i00]) + t1.w1 * f32(p3[pl + t1.i01])) +
+                           t1.h1 * (t1.w0 * f32(p3[pl + t1.i10]) + t1.w1 * f32(p3[pl + t1.i11])));
+        let wp = (base + ch) * $T4;
+        for (var q = 0; q < $T4; q++) {
+          let wv = s_w[wp + q];
+          acc0[q] = mac(acc0[q], wv, v0);
+          acc1[q] = mac(acc1[q], wv, v1);
+        }
+      }
+    }
+  }
+
+  let pix0 = Y * W + X0;
+  for (var t = 0; t < $T; t++) {
+    if (oc0 + t < cout) { out[(oc0 + t) * hw + pix0] = $O(activate(acc0[t / 4][t % 4], act)); }
+  }
+  if (has1) {
+    let pix1 = Y * W + X1;
+    for (var t = 0; t < $T; t++) {
+      if (oc0 + t < cout) { out[(oc0 + t) * hw + pix1] = $O(activate(acc1[t / 4][t % 4], act)); }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Detection kernels (float score map)
 // ---------------------------------------------------------------------------------------------
@@ -604,6 +1062,53 @@ fn run(i: i32) {
     for (var k = max(0, y - r); k <= min(h - 1, y + r); k++) { m = max(m, src[k * w + x]); }
   }
   dst[i] = m;
+}
+
+//@kernel k_max_filter_2d
+//@entry
+// Single-pass 2D (2r+1)x(2r+1) max filter in workgroup shared memory (r <= 4), 32x8 output tile.
+// Eliminates the intermediate horizontal-pass buffer and cuts DRAM traffic in half.
+// Workgroup storage: (40*16 + 32*16)*4 = 4,608 bytes.
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+var<workgroup> s_tile: array<f32, 640>;
+var<workgroup> s_row: array<f32, 512>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let w = pi(0u);
+  let h = pi(1u);
+  let r = pi(2u);
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let tid = ty * 32 + tx;
+  let x0 = i32(wg.x) * 32;
+  let y0 = i32(wg.y) * 8;
+  let tw = 32 + 2 * r;
+  let th = 8 + 2 * r;
+  let total = tw * th;
+  for (var idx = tid; idx < total; idx += 256) {
+    let ly = idx / tw;
+    let lx = idx - ly * tw;
+    let sy = min(max(y0 + ly - r, 0), h - 1);
+    let sx = min(max(x0 + lx - r, 0), w - 1);
+    s_tile[idx] = src[sy * w + sx];
+  }
+  workgroupBarrier();
+  let win = 2 * r + 1;
+  for (var ly = ty; ly < th; ly += 8) {
+    let base = ly * tw + tx;
+    var m = s_tile[base];
+    for (var dx = 1; dx < win; dx++) { m = max(m, s_tile[base + dx]); }
+    s_row[ly * 32 + tx] = m;
+  }
+  workgroupBarrier();
+  let y = y0 + ty;
+  let x = x0 + tx;
+  if (y < h && x < w) {
+    var m = s_row[ty * 32 + tx];
+    for (var dy = 1; dy < win; dy++) { m = max(m, s_row[(ty + dy) * 32 + tx]); }
+    dst[y * w + x] = m;
+  }
 }
 
 //@kernel k_nms_init
@@ -729,6 +1234,250 @@ fn run(b: i32) {
   }
 }
 
+//@kernel k_select_count_blk
+//@entry
+// Coalesced per-block selection count: one 256-thread workgroup per kScanBlock elements.
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> counts: array<u32>;
+var<workgroup> s_cnt: array<u32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let mode = pi(1u);
+  let th = pf(2u);
+  let b = i32(wg.x);
+  let idx = b * kScanBlock + i32(li);
+  var hit = 0u;
+  if (idx < n) {
+    let sel = select(v[idx] == th, v[idx] > th, mode == kGreater);
+    hit = select(0u, 1u, sel);
+  }
+  s_cnt[li] = hit;
+  workgroupBarrier();
+  for (var off = 128u; off > 0u; off >>= 1u) {
+    if (li < off) { s_cnt[li] += s_cnt[li + off]; }
+    workgroupBarrier();
+  }
+  if (li == 0u) { counts[b] = s_cnt[0]; }
+}
+
+//@kernel k_select_write_blk
+//@entry
+// Coalesced ordered compaction write: one 256-thread workgroup per kScanBlock elements.
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read> offsets: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<i32>;
+var<workgroup> s_scan: array<u32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let mode = pi(1u);
+  let th = pf(2u);
+  let limit = pu(3u);
+  let out_off = pi(4u);
+  let b = i32(wg.x);
+  let idx = b * kScanBlock + i32(li);
+  var sel = false;
+  if (idx < n) {
+    sel = select(v[idx] == th, v[idx] > th, mode == kGreater);
+  }
+  let flag = select(0u, 1u, sel);
+  s_scan[li] = flag;
+  workgroupBarrier();
+  for (var off = 1u; off < 256u; off <<= 1u) {
+    var prev = 0u;
+    if (li >= off) { prev = s_scan[li - off]; }
+    workgroupBarrier();
+    s_scan[li] += prev;
+    workgroupBarrier();
+  }
+  if (sel) {
+    let pos = offsets[b] + (s_scan[li] - 1u);
+    if (pos < limit) { out[out_off + i32(pos)] = idx; }
+  }
+}
+
+//@kernel k_select_scan_wg
+//@entry
+// Parallel exclusive prefix sum over `blocks` counts in one 256-thread workgroup; counts[blocks] = total.
+@group(0) @binding(1) var<storage, read_write> counts: array<u32>;
+var<workgroup> s_tot: array<u32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(local_invocation_index) li: u32) {
+  let blocks = pi(0u);
+  let chunk = (blocks + 255) / 256;
+  let start = i32(li) * chunk;
+  let end = min(blocks, start + chunk);
+  var local_sum = 0u;
+  for (var b = start; b < end; b++) { local_sum += counts[b]; }
+  s_tot[li] = local_sum;
+  workgroupBarrier();
+  for (var off = 1u; off < 256u; off <<= 1u) {
+    var prev = 0u;
+    if (li >= off) { prev = s_tot[li - off]; }
+    workgroupBarrier();
+    s_tot[li] += prev;
+    workgroupBarrier();
+  }
+  var run_sum = s_tot[li] - local_sum;
+  for (var b = start; b < end; b++) {
+    let c = counts[b];
+    counts[b] = run_sum;
+    run_sum += c;
+  }
+  if (li == 255u) { counts[blocks] = s_tot[255]; }
+}
+
+//@kernel k_radix_init
+// Initializes 4-word device radix state: [prefix=0, mask=0, remaining=best, above=0].
+@group(0) @binding(1) var<storage, read_write> state: array<u32>;
+fn run(i: i32) {
+  if (i != 0) { return; }
+  state[0] = 0u;
+  state[1] = 0u;
+  state[2] = pu(0u);
+  state[3] = 0u;
+}
+
+//@kernel k_histogram_dev
+//@entry
+// Device-driven radix histogram: reads prefix = state[0], mask = state[1] from device buffer.
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> hist: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read> state: array<u32>;
+var<workgroup> s_zero: atomic<u32>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let shift = pu(1u);
+  if (li == 0u) { atomicStore(&s_zero, 0u); }
+  workgroupBarrier();
+  let prefix = state[0];
+  let mask = state[1];
+  let base = i32(wg.x) * 1024 + i32(li);
+  for (var k = 0; k < 4; k++) {
+    let idx = base + k * 256;
+    if (idx < n) {
+      let bits = bitcast<u32>(v[idx]);
+      if ((bits & mask) == prefix) {
+        let bin = (bits >> shift) & 65535u;
+        if (bin == 0u) {
+          atomicAdd(&s_zero, 1u);
+        } else {
+          atomicAdd(&hist[bin], 1u);
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+  if (li == 0u) {
+    let z = atomicLoad(&s_zero);
+    if (z > 0u) { atomicAdd(&hist[0], z); }
+  }
+}
+
+//@kernel k_radix_step
+//@entry
+// Device-side 65536-bin descending radix selection step (eliminates 256 KB host readback & sync).
+@group(0) @binding(1) var<storage, read> hist: array<u32>;
+@group(0) @binding(2) var<storage, read_write> state: array<u32>;
+var<workgroup> s_blk: array<u32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(local_invocation_index) li: u32) {
+  let shift = pu(0u);
+  let best = pu(1u);
+  let grp = 255u - li;
+  var sum = 0u;
+  let b0 = grp * 256u;
+  for (var k = 0u; k < 256u; k++) { sum += hist[b0 + k]; }
+  s_blk[li] = sum;
+  workgroupBarrier();
+  if (li == 0u) {
+    var rem = state[2];
+    var g = 0u;
+    while (g < 255u && s_blk[g] < rem) {
+      rem -= s_blk[g];
+      g++;
+    }
+    let tgrp = 255u - g;
+    let lo = tgrp * 256u;
+    var bin = lo + 255u;
+    while (bin > lo && hist[bin] < rem) {
+      rem -= hist[bin];
+      bin--;
+    }
+    state[0] = state[0] | (bin << shift);
+    state[1] = state[1] | (65535u << shift);
+    state[2] = rem;
+    state[3] = best - rem;
+  }
+}
+
+//@kernel k_select_count_blk_dev
+//@entry
+// Coalesced per-block selection count reading threshold from device radix state[0].
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> counts: array<u32>;
+@group(0) @binding(3) var<storage, read> state: array<u32>;
+var<workgroup> s_cnt: array<u32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let mode = pi(1u);
+  let th = bitcast<f32>(state[0]);
+  let b = i32(wg.x);
+  let idx = b * kScanBlock + i32(li);
+  var hit = 0u;
+  if (idx < n) {
+    let sel = select(v[idx] == th, v[idx] > th, mode == kGreater);
+    hit = select(0u, 1u, sel);
+  }
+  s_cnt[li] = hit;
+  workgroupBarrier();
+  for (var off = 128u; off > 0u; off >>= 1u) {
+    if (li < off) { s_cnt[li] += s_cnt[li + off]; }
+    workgroupBarrier();
+  }
+  if (li == 0u) { counts[b] = s_cnt[0]; }
+}
+
+//@kernel k_select_write_blk_dev
+//@entry
+// Coalesced ordered compaction write reading threshold, limit and out_off from device radix state.
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read> offsets: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<i32>;
+@group(0) @binding(4) var<storage, read> state: array<u32>;
+var<workgroup> s_scan: array<u32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let mode = pi(1u);
+  let th = bitcast<f32>(state[0]);
+  let limit = select(state[2], state[3], mode == kGreater);
+  let out_off = select(i32(state[3]), 0, mode == kGreater);
+  let b = i32(wg.x);
+  let idx = b * kScanBlock + i32(li);
+  var sel = false;
+  if (idx < n) {
+    sel = select(v[idx] == th, v[idx] > th, mode == kGreater);
+  }
+  let flag = select(0u, 1u, sel);
+  s_scan[li] = flag;
+  workgroupBarrier();
+  for (var off = 1u; off < 256u; off <<= 1u) {
+    var prev = 0u;
+    if (li >= off) { prev = s_scan[li - off]; }
+    workgroupBarrier();
+    s_scan[li] += prev;
+    workgroupBarrier();
+  }
+  if (sel) {
+    let pos = offsets[b] + (s_scan[li] - 1u);
+    if (pos < limit) { out[out_off + i32(pos)] = idx; }
+  }
+}
+
 //@kernel k_fill_u32
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
 fn run(i: i32) {
@@ -739,18 +1488,40 @@ fn run(i: i32) {
 }
 
 //@kernel k_histogram
-// Radix select: histogram of 16 bits of the float bits, over the values whose higher bits equal `prefix`.
-// Values are non-negative, so the bit patterns order like the floats.
+//@entry
+// Radix select histogram with workgroup-aggregated bin-0 counter (avoids global atomic contention on zeros).
+// Each 256-thread workgroup scans 1024 elements coalesced.
 @group(0) @binding(1) var<storage, read> v: array<f32>;
 @group(0) @binding(2) var<storage, read_write> hist: array<atomic<u32>>;
-fn run(i: i32) {
+var<workgroup> s_zero: atomic<u32>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
   let n = pi(0u);
   let mask = pu(1u);
   let prefix = pu(2u);
   let shift = pu(3u);
-  if (i >= n) { return; }
-  let bits = bitcast<u32>(v[i]);
-  if ((bits & mask) == prefix) { atomicAdd(&hist[(bits >> shift) & 65535u], 1u); }
+  if (li == 0u) { atomicStore(&s_zero, 0u); }
+  workgroupBarrier();
+  let base = i32(wg.x) * 1024 + i32(li);
+  for (var k = 0; k < 4; k++) {
+    let idx = base + k * 256;
+    if (idx < n) {
+      let bits = bitcast<u32>(v[idx]);
+      if ((bits & mask) == prefix) {
+        let bin = (bits >> shift) & 65535u;
+        if (bin == 0u) {
+          atomicAdd(&s_zero, 1u);
+        } else {
+          atomicAdd(&hist[bin], 1u);
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+  if (li == 0u) {
+    let z = atomicLoad(&s_zero);
+    if (z > 0u) { atomicAdd(&hist[0], z); }
+  }
 }
 
 //@kernel k_rank_sort
@@ -1008,6 +1779,137 @@ fn run(i: i32) {
   for (var j = 0; j < dim; j++) { desc[d + j] = desc[d + j] / norm; }
 }
 
+//@kernel k_normalize_rows_wg
+//@entry
+// Coalesced row L2 normalization: 8 rows per workgroup, 32 threads per row.
+@group(0) @binding(1) var<storage, read_write> desc: array<f32>;
+var<workgroup> s_norm: array<f32, 256>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let n = pi(0u);
+  let dim = pi(1u);
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let row = i32(wg.x) * 8 + ty;
+  var sum = 0.0;
+  if (row < n) {
+    let base = row * dim;
+    for (var j = tx; j < dim; j += 32) {
+      let v = desc[base + j];
+      sum += v * v;
+    }
+  }
+  s_norm[ty * 32 + tx] = sum;
+  workgroupBarrier();
+  for (var off = 16; off > 0; off >>= 1) {
+    if (tx < off) { s_norm[ty * 32 + tx] += s_norm[ty * 32 + tx + off]; }
+    workgroupBarrier();
+  }
+  if (row < n) {
+    let norm = max(sqrt(s_norm[ty * 32]), 1e-12);
+    let base = row * dim;
+    for (var j = tx; j < dim; j += 32) {
+      desc[base + j] = desc[base + j] / norm;
+    }
+  }
+}
+
+//@kernel k_sddh_gemm
+//@entry
+// Tiled shared-memory GEMM: C[M, N] = A[M, K] * B[K, N], optional SELU ($S = 1).
+// 32x32 output tile per 16x16 workgroup (2x2 outputs/thread), BK = 16.
+// Workgroup storage: (32*17 + 16*33)*4 = 4,288 bytes.
+@group(0) @binding(1) var<storage, read> A: array<f32>;
+@group(0) @binding(2) var<storage, read> B: array<f32>;
+@group(0) @binding(3) var<storage, read_write> C: array<f32>;
+var<workgroup> sA: array<f32, 544>;
+var<workgroup> sB: array<f32, 528>;
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let M = pi(0u);
+  let N = pi(1u);
+  let K = pi(2u);
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let row0 = i32(wg.y) * 32;
+  let col0 = i32(wg.x) * 32;
+
+  var c00 = 0.0;
+  var c01 = 0.0;
+  var c10 = 0.0;
+  var c11 = 0.0;
+
+  let r0 = row0 + ty;
+  let r1 = r0 + 16;
+  let col_a = col0 + tx;
+  let col_b = col_a + 16;
+
+  for (var k0 = 0; k0 < K; k0 += 16) {
+    let ka = k0 + tx;
+    sA[ty * 17 + tx] = select(0.0, A[r0 * K + ka], r0 < M && ka < K);
+    sA[(ty + 16) * 17 + tx] = select(0.0, A[r1 * K + ka], r1 < M && ka < K);
+    let kb = k0 + ty;
+    sB[ty * 33 + tx] = select(0.0, B[kb * N + col_a], kb < K && col_a < N);
+    sB[ty * 33 + tx + 16] = select(0.0, B[kb * N + col_b], kb < K && col_b < N);
+    workgroupBarrier();
+
+    for (var k = 0; k < 16; k++) {
+      let a0 = sA[ty * 17 + k];
+      let a1 = sA[(ty + 16) * 17 + k];
+      let b0 = sB[k * 33 + tx];
+      let b1 = sB[k * 33 + tx + 16];
+      c00 += a0 * b0;
+      c01 += a0 * b1;
+      c10 += a1 * b0;
+      c11 += a1 * b1;
+    }
+    workgroupBarrier();
+  }
+
+  if ($S == 1) {
+    c00 = selu(c00);
+    c01 = selu(c01);
+    c10 = selu(c10);
+    c11 = selu(c11);
+  }
+  if (r0 < M && col_a < N) { C[r0 * N + col_a] = c00; }
+  if (r0 < M && col_b < N) { C[r0 * N + col_b] = c01; }
+  if (r1 < M && col_a < N) { C[r1 * N + col_a] = c10; }
+  if (r1 < M && col_b < N) { C[r1 * N + col_b] = c11; }
+}
+
+//@kernel k_chw_to_hwc
+//@entry
+// Coalesced tiled transpose: C x HW -> HW x C (32x32 tile per 32x8 workgroup).
+// Grid: (gx, gy) for spatial blocks of 32 pixels, gz for channel blocks of 32.
+@group(0) @binding(1) var<storage, read> src: array<real>;
+@group(0) @binding(2) var<storage, read_write> dst: array<real>;
+var<workgroup> tile: array<real, 1056>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let c = pi(0u);
+  let hw = pi(1u);
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let bx = i32(wg.y * nw.x + wg.x) * 32;
+  let bc = i32(wg.z) * 32;
+  for (var j = 0; j < 32; j += 8) {
+    let ch = bc + ty + j;
+    let pix = bx + tx;
+    if (ch < c && pix < hw) {
+      tile[(ty + j) * 33 + tx] = src[ch * hw + pix];
+    }
+  }
+  workgroupBarrier();
+  for (var j = 0; j < 32; j += 8) {
+    let pix = bx + ty + j;
+    let ch = bc + tx;
+    if (pix < hw && ch < c) {
+      dst[pix * c + ch] = tile[tx * 33 + (ty + j)];
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Descriptor head on a pyramid: the feature map is the L2-normalized pyramid, cropped to w x h at
 // (left, top). These kernels normalize only the pixels the keypoints touch; they replace k_sddh_offset0
@@ -1140,6 +2042,400 @@ fn run(t: i32) {
   for (var ch = 0; ch < c; ch++) { sampled[out + ch] = acc[ch]; }
 }
 
+//@kernel k_sddh_patch_pyramid_hwc32
+//@entry
+// Specialized 4x32-channel HWC pyramid patch extraction: 8 patch pixels per 32x8 workgroup,
+// 32 coalesced lanes per pixel (pure registers + 1 KB norm reduction).
+//@use pyramid
+@group(0) @binding(5) var<storage, read> xy_norm: array<f32>;
+@group(0) @binding(6) var<storage, read_write> patches: array<f32>;
+var<workgroup> s_norm: array<f32, 256>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let h = pi(28u);
+  let w = pi(29u);
+  let n = pi(30u);
+  let K = pi(31u);
+  let kk = K * K;
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let t = i32(wg.x) * 8 + ty;
+
+  var in_bounds = false;
+  var v0 = 0.0;
+  var v1 = 0.0;
+  var v2 = 0.0;
+  var v3 = 0.0;
+  if (t < n * kk) {
+    let i = t / kk;
+    let q = t % kk;
+    let lo = (K - 1) / 2;
+    let kx = (xy_norm[2 * i] / 2.0 + 0.5) * f32(w - 1);
+    let ky = (xy_norm[2 * i + 1] / 2.0 + 0.5) * f32(h - 1);
+    let px = i32(kx) - lo + q % K;
+    let py = i32(ky) - lo + q / K;
+    if (px >= 0 && px < w && py >= 0 && py < h) {
+      in_bounds = true;
+      let X = px + pa_left();
+      let Y = py + pa_top();
+      let t0 = part_taps(0, X, Y);
+      if (t0.direct) { v0 = f32(p0[t0.i00 * 32 + tx]); }
+      else {
+        v0 = t0.h0 * (t0.w0 * f32(p0[t0.i00 * 32 + tx]) + t0.w1 * f32(p0[t0.i01 * 32 + tx])) +
+             t0.h1 * (t0.w0 * f32(p0[t0.i10 * 32 + tx]) + t0.w1 * f32(p0[t0.i11 * 32 + tx]));
+      }
+      let t1 = part_taps(1, X, Y);
+      if (t1.direct) { v1 = f32(p1[t1.i00 * 32 + tx]); }
+      else {
+        v1 = t1.h0 * (t1.w0 * f32(p1[t1.i00 * 32 + tx]) + t1.w1 * f32(p1[t1.i01 * 32 + tx])) +
+             t1.h1 * (t1.w0 * f32(p1[t1.i10 * 32 + tx]) + t1.w1 * f32(p1[t1.i11 * 32 + tx]));
+      }
+      let t2 = part_taps(2, X, Y);
+      if (t2.direct) { v2 = f32(p2[t2.i00 * 32 + tx]); }
+      else {
+        v2 = t2.h0 * (t2.w0 * f32(p2[t2.i00 * 32 + tx]) + t2.w1 * f32(p2[t2.i01 * 32 + tx])) +
+             t2.h1 * (t2.w0 * f32(p2[t2.i10 * 32 + tx]) + t2.w1 * f32(p2[t2.i11 * 32 + tx]));
+      }
+      let t3 = part_taps(3, X, Y);
+      if (t3.direct) { v3 = f32(p3[t3.i00 * 32 + tx]); }
+      else {
+        v3 = t3.h0 * (t3.w0 * f32(p3[t3.i00 * 32 + tx]) + t3.w1 * f32(p3[t3.i01 * 32 + tx])) +
+             t3.h1 * (t3.w0 * f32(p3[t3.i10 * 32 + tx]) + t3.w1 * f32(p3[t3.i11 * 32 + tx]));
+      }
+    }
+  }
+  s_norm[ty * 32 + tx] = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+  workgroupBarrier();
+  for (var off = 16; off > 0; off >>= 1) {
+    if (tx < off) { s_norm[ty * 32 + tx] += s_norm[ty * 32 + tx + off]; }
+    workgroupBarrier();
+  }
+  if (in_bounds) {
+    let norm = max(sqrt(s_norm[ty * 32]), 1e-12);
+    let out = t * 128 + tx;
+    patches[out] = v0 / norm;
+    patches[out + 32] = v1 / norm;
+    patches[out + 64] = v2 / norm;
+    patches[out + 96] = v3 / norm;
+  }
+}
+
+//@kernel k_sddh_offset0_patch_t
+// k_sddh_offset0_patch with tap-major weights weight[(ch*K*K + q) * m2 + j] for coalesced reads.
+@group(0) @binding(1) var<storage, read> patches: array<f32>;
+@group(0) @binding(2) var<storage, read> xy_norm: array<f32>;
+@group(0) @binding(3) var<storage, read> weight: array<f32>;
+@group(0) @binding(4) var<storage, read> bias: array<f32>;
+@group(0) @binding(5) var<storage, read_write> o0: array<f32>;
+fn run(t: i32) {
+  let c = pi(0u);
+  let h = pi(1u);
+  let w = pi(2u);
+  let n = pi(3u);
+  let K = pi(4u);
+  let m2 = pi(5u);
+  if (t >= n * m2) { return; }
+  let i = t / m2;
+  let j = t % m2;
+  let lo = (K - 1) / 2;
+  let kx = (xy_norm[2 * i] / 2.0 + 0.5) * f32(w - 1);
+  let ky = (xy_norm[2 * i + 1] / 2.0 + 0.5) * f32(h - 1);
+  let ix = i32(kx);
+  let iy = i32(ky);
+  let inp = i * K * K * c;
+  var acc = 0.0;
+  for (var ch = 0; ch < c; ch++) {
+    for (var a = 0; a < K; a++) {
+      let py = iy - lo + a;
+      if (py < 0 || py >= h) { continue; }
+      for (var b = 0; b < K; b++) {
+        let px = ix - lo + b;
+        if (px >= 0 && px < w) {
+          let tap = (ch * K + a) * K + b;
+          acc += weight[tap * m2 + j] * patches[inp + (a * K + b) * c + ch];
+        }
+      }
+    }
+  }
+  o0[t] = selu(acc + bias[j]);
+}
+
+//@kernel k_sddh_sample_pyramid_hwc32
+//@entry
+// Specialized 4x32-channel HWC pyramid bilinear sampling: 8 samples per 32x8 workgroup,
+// 32 coalesced lanes per sample (pure registers + 1 KB norm reduction).
+//@use pyramid
+@group(0) @binding(5) var<storage, read> xy_norm: array<f32>;
+@group(0) @binding(6) var<storage, read> o1: array<f32>;
+@group(0) @binding(7) var<storage, read_write> sampled: array<f32>;
+var<workgroup> s_norm: array<f32, 256>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let h = pi(28u);
+  let w = pi(29u);
+  let n = pi(30u);
+  let M = pi(31u);
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let t = i32(wg.x) * 8 + ty;
+  let valid = t < n * M;
+
+  var b = bilinear_zero();
+  if (valid) {
+    let i = t / M;
+    let m = t % M;
+    let wh0 = f32(w - 1);
+    let wh1 = f32(h - 1);
+    let kx = (xy_norm[2 * i] / 2.0 + 0.5) * wh0;
+    let ky = (xy_norm[2 * i + 1] / 2.0 + 0.5) * wh1;
+    let off = i * 2 * M;
+    var gx = 2.0 * (kx + o1[off + m]) / wh0 - 1.0;
+    var gy = 2.0 * (ky + o1[off + M + m]) / wh1 - 1.0;
+    gx = ((gx + 1.0) / 2.0) * wh0;
+    gy = ((gy + 1.0) / 2.0) * wh1;
+    b = bilinear_setup(gx, gy, w, h);
+  }
+
+  var a0 = 0.0;
+  var a1 = 0.0;
+  var a2 = 0.0;
+  var a3 = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let X = b.idx[k] % w + pa_left();
+    let Y = b.idx[k] / w + pa_top();
+    var v0 = 0.0;
+    var v1 = 0.0;
+    var v2 = 0.0;
+    var v3 = 0.0;
+    if (valid) {
+      let t0 = part_taps(0, X, Y);
+      if (t0.direct) { v0 = f32(p0[t0.i00 * 32 + tx]); }
+      else {
+        v0 = t0.h0 * (t0.w0 * f32(p0[t0.i00 * 32 + tx]) + t0.w1 * f32(p0[t0.i01 * 32 + tx])) +
+             t0.h1 * (t0.w0 * f32(p0[t0.i10 * 32 + tx]) + t0.w1 * f32(p0[t0.i11 * 32 + tx]));
+      }
+      let t1 = part_taps(1, X, Y);
+      if (t1.direct) { v1 = f32(p1[t1.i00 * 32 + tx]); }
+      else {
+        v1 = t1.h0 * (t1.w0 * f32(p1[t1.i00 * 32 + tx]) + t1.w1 * f32(p1[t1.i01 * 32 + tx])) +
+             t1.h1 * (t1.w0 * f32(p1[t1.i10 * 32 + tx]) + t1.w1 * f32(p1[t1.i11 * 32 + tx]));
+      }
+      let t2 = part_taps(2, X, Y);
+      if (t2.direct) { v2 = f32(p2[t2.i00 * 32 + tx]); }
+      else {
+        v2 = t2.h0 * (t2.w0 * f32(p2[t2.i00 * 32 + tx]) + t2.w1 * f32(p2[t2.i01 * 32 + tx])) +
+             t2.h1 * (t2.w0 * f32(p2[t2.i10 * 32 + tx]) + t2.w1 * f32(p2[t2.i11 * 32 + tx]));
+      }
+      let t3 = part_taps(3, X, Y);
+      if (t3.direct) { v3 = f32(p3[t3.i00 * 32 + tx]); }
+      else {
+        v3 = t3.h0 * (t3.w0 * f32(p3[t3.i00 * 32 + tx]) + t3.w1 * f32(p3[t3.i01 * 32 + tx])) +
+             t3.h1 * (t3.w0 * f32(p3[t3.i10 * 32 + tx]) + t3.w1 * f32(p3[t3.i11 * 32 + tx]));
+      }
+    }
+    s_norm[ty * 32 + tx] = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    workgroupBarrier();
+    for (var off = 16; off > 0; off >>= 1) {
+      if (tx < off) { s_norm[ty * 32 + tx] += s_norm[ty * 32 + tx + off]; }
+      workgroupBarrier();
+    }
+    let scale = b.wt[k] / max(sqrt(s_norm[ty * 32]), 1e-12);
+    a0 += scale * v0;
+    a1 += scale * v1;
+    a2 += scale * v2;
+    a3 += scale * v3;
+    workgroupBarrier();
+  }
+  if (valid) {
+    let out = t * 128 + tx;
+    sampled[out] = a0;
+    sampled[out + 32] = a1;
+    sampled[out + 64] = a2;
+    sampled[out + 96] = a3;
+  }
+}
+
+//@kernel k_sddh_patch_pyramid_chw32
+//@entry
+// Specialized 4x32-channel CHW pyramid patch extraction (zero full-frame transpose):
+// 8 patch pixels per 32x8 workgroup, 32 lanes per pixel (pure registers + 1 KB norm reduction).
+//@use pyramid
+@group(0) @binding(5) var<storage, read> xy_norm: array<f32>;
+@group(0) @binding(6) var<storage, read_write> patches: array<f32>;
+var<workgroup> s_norm: array<f32, 256>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let h = pi(28u);
+  let w = pi(29u);
+  let n = pi(30u);
+  let K = pi(31u);
+  let kk = K * K;
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let t = i32(wg.x) * 8 + ty;
+  let pl0 = tx * (pa_h(0) * pa_w(0));
+  let pl1 = tx * (pa_h(1) * pa_w(1));
+  let pl2 = tx * (pa_h(2) * pa_w(2));
+  let pl3 = tx * (pa_h(3) * pa_w(3));
+
+  var in_bounds = false;
+  var v0 = 0.0;
+  var v1 = 0.0;
+  var v2 = 0.0;
+  var v3 = 0.0;
+  if (t < n * kk) {
+    let i = t / kk;
+    let q = t % kk;
+    let lo = (K - 1) / 2;
+    let kx = (xy_norm[2 * i] / 2.0 + 0.5) * f32(w - 1);
+    let ky = (xy_norm[2 * i + 1] / 2.0 + 0.5) * f32(h - 1);
+    let px = i32(kx) - lo + q % K;
+    let py = i32(ky) - lo + q / K;
+    if (px >= 0 && px < w && py >= 0 && py < h) {
+      in_bounds = true;
+      let X = px + pa_left();
+      let Y = py + pa_top();
+      let t0 = part_taps(0, X, Y);
+      if (t0.direct) { v0 = f32(p0[pl0 + t0.i00]); }
+      else {
+        v0 = t0.h0 * (t0.w0 * f32(p0[pl0 + t0.i00]) + t0.w1 * f32(p0[pl0 + t0.i01])) +
+             t0.h1 * (t0.w0 * f32(p0[pl0 + t0.i10]) + t0.w1 * f32(p0[pl0 + t0.i11]));
+      }
+      let t1 = part_taps(1, X, Y);
+      if (t1.direct) { v1 = f32(p1[pl1 + t1.i00]); }
+      else {
+        v1 = t1.h0 * (t1.w0 * f32(p1[pl1 + t1.i00]) + t1.w1 * f32(p1[pl1 + t1.i01])) +
+             t1.h1 * (t1.w0 * f32(p1[pl1 + t1.i10]) + t1.w1 * f32(p1[pl1 + t1.i11]));
+      }
+      let t2 = part_taps(2, X, Y);
+      if (t2.direct) { v2 = f32(p2[pl2 + t2.i00]); }
+      else {
+        v2 = t2.h0 * (t2.w0 * f32(p2[pl2 + t2.i00]) + t2.w1 * f32(p2[pl2 + t2.i01])) +
+             t2.h1 * (t2.w0 * f32(p2[pl2 + t2.i10]) + t2.w1 * f32(p2[pl2 + t2.i11]));
+      }
+      let t3 = part_taps(3, X, Y);
+      if (t3.direct) { v3 = f32(p3[pl3 + t3.i00]); }
+      else {
+        v3 = t3.h0 * (t3.w0 * f32(p3[pl3 + t3.i00]) + t3.w1 * f32(p3[pl3 + t3.i01])) +
+             t3.h1 * (t3.w0 * f32(p3[pl3 + t3.i10]) + t3.w1 * f32(p3[pl3 + t3.i11]));
+      }
+    }
+  }
+  s_norm[ty * 32 + tx] = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+  workgroupBarrier();
+  for (var off = 16; off > 0; off >>= 1) {
+    if (tx < off) { s_norm[ty * 32 + tx] += s_norm[ty * 32 + tx + off]; }
+    workgroupBarrier();
+  }
+  if (in_bounds) {
+    let norm = max(sqrt(s_norm[ty * 32]), 1e-12);
+    let out = t * 128 + tx;
+    patches[out] = v0 / norm;
+    patches[out + 32] = v1 / norm;
+    patches[out + 64] = v2 / norm;
+    patches[out + 96] = v3 / norm;
+  }
+}
+
+//@kernel k_sddh_sample_pyramid_chw32
+//@entry
+// Specialized 4x32-channel CHW pyramid bilinear sampling (zero full-frame transpose):
+// 8 samples per 32x8 workgroup, 32 lanes per sample (pure registers + 1 KB norm reduction).
+//@use pyramid
+@group(0) @binding(5) var<storage, read> xy_norm: array<f32>;
+@group(0) @binding(6) var<storage, read> o1: array<f32>;
+@group(0) @binding(7) var<storage, read_write> sampled: array<f32>;
+var<workgroup> s_norm: array<f32, 256>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let h = pi(28u);
+  let w = pi(29u);
+  let n = pi(30u);
+  let M = pi(31u);
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let t = i32(wg.x) * 8 + ty;
+  let valid = t < n * M;
+  let pl0 = tx * (pa_h(0) * pa_w(0));
+  let pl1 = tx * (pa_h(1) * pa_w(1));
+  let pl2 = tx * (pa_h(2) * pa_w(2));
+  let pl3 = tx * (pa_h(3) * pa_w(3));
+
+  var b = bilinear_zero();
+  if (valid) {
+    let i = t / M;
+    let m = t % M;
+    let wh0 = f32(w - 1);
+    let wh1 = f32(h - 1);
+    let kx = (xy_norm[2 * i] / 2.0 + 0.5) * wh0;
+    let ky = (xy_norm[2 * i + 1] / 2.0 + 0.5) * wh1;
+    let off = i * 2 * M;
+    var gx = 2.0 * (kx + o1[off + m]) / wh0 - 1.0;
+    var gy = 2.0 * (ky + o1[off + M + m]) / wh1 - 1.0;
+    gx = ((gx + 1.0) / 2.0) * wh0;
+    gy = ((gy + 1.0) / 2.0) * wh1;
+    b = bilinear_setup(gx, gy, w, h);
+  }
+
+  var a0 = 0.0;
+  var a1 = 0.0;
+  var a2 = 0.0;
+  var a3 = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let X = b.idx[k] % w + pa_left();
+    let Y = b.idx[k] / w + pa_top();
+    var v0 = 0.0;
+    var v1 = 0.0;
+    var v2 = 0.0;
+    var v3 = 0.0;
+    if (valid) {
+      let t0 = part_taps(0, X, Y);
+      if (t0.direct) { v0 = f32(p0[pl0 + t0.i00]); }
+      else {
+        v0 = t0.h0 * (t0.w0 * f32(p0[pl0 + t0.i00]) + t0.w1 * f32(p0[pl0 + t0.i01])) +
+             t0.h1 * (t0.w0 * f32(p0[pl0 + t0.i10]) + t0.w1 * f32(p0[pl0 + t0.i11]));
+      }
+      let t1 = part_taps(1, X, Y);
+      if (t1.direct) { v1 = f32(p1[pl1 + t1.i00]); }
+      else {
+        v1 = t1.h0 * (t1.w0 * f32(p1[pl1 + t1.i00]) + t1.w1 * f32(p1[pl1 + t1.i01])) +
+             t1.h1 * (t1.w0 * f32(p1[pl1 + t1.i10]) + t1.w1 * f32(p1[pl1 + t1.i11]));
+      }
+      let t2 = part_taps(2, X, Y);
+      if (t2.direct) { v2 = f32(p2[pl2 + t2.i00]); }
+      else {
+        v2 = t2.h0 * (t2.w0 * f32(p2[pl2 + t2.i00]) + t2.w1 * f32(p2[pl2 + t2.i01])) +
+             t2.h1 * (t2.w0 * f32(p2[pl2 + t2.i10]) + t2.w1 * f32(p2[pl2 + t2.i11]));
+      }
+      let t3 = part_taps(3, X, Y);
+      if (t3.direct) { v3 = f32(p3[pl3 + t3.i00]); }
+      else {
+        v3 = t3.h0 * (t3.w0 * f32(p3[pl3 + t3.i00]) + t3.w1 * f32(p3[pl3 + t3.i01])) +
+             t3.h1 * (t3.w0 * f32(p3[pl3 + t3.i10]) + t3.w1 * f32(p3[pl3 + t3.i11]));
+      }
+    }
+    s_norm[ty * 32 + tx] = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    workgroupBarrier();
+    for (var off = 16; off > 0; off >>= 1) {
+      if (tx < off) { s_norm[ty * 32 + tx] += s_norm[ty * 32 + tx + off]; }
+      workgroupBarrier();
+    }
+    let scale = b.wt[k] / max(sqrt(s_norm[ty * 32]), 1e-12);
+    a0 += scale * v0;
+    a1 += scale * v1;
+    a2 += scale * v2;
+    a3 += scale * v3;
+    workgroupBarrier();
+  }
+  if (valid) {
+    let out = t * 128 + tx;
+    sampled[out] = a0;
+    sampled[out + 32] = a1;
+    sampled[out + 64] = a2;
+    sampled[out + 96] = a3;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // RaCo kernels (normalize, pad_reflect, detect_raco), ported from the Metal backend. Same float32 steps
 // as the CPU backend, except that the softmax sum is a compensated float sum in blocks instead of a double
@@ -1157,6 +2453,18 @@ fn run(i: i32) {
   if (i >= c * hw) { return; }
   let ch = i / hw;
   out[i] = real((f32(x[i]) - ms[ch]) / ms[c + ch]);
+}
+
+//@kernel k_normalize_u
+// Channel normalization for c <= 4 with mean/std passed in uniforms (avoids buffer write + flush).
+@group(0) @binding(1) var<storage, read> x: array<real>;
+@group(0) @binding(2) var<storage, read_write> out: array<real>;
+fn run(i: i32) {
+  let c = pi(0u);
+  let hw = pi(1u);
+  if (i >= c * hw) { return; }
+  let ch = u32(i / hw);
+  out[i] = real((f32(x[i]) - pf(2u + ch)) / pf(6u + ch));
 }
 
 //@kernel k_pad_reflect
@@ -1247,6 +2555,58 @@ fn run(i: i32) {
     sum = t;
   }
   stats[1] = sum;
+}
+
+//@kernel k_softmax_block_max_blk
+//@entry
+// Coalesced workgroup max over 1024 elements per block.
+@group(0) @binding(1) var<storage, read> l: array<real>;
+@group(0) @binding(2) var<storage, read_write> partial: array<f32>;
+var<workgroup> s_max: array<f32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let b = i32(wg.x);
+  let base = b * 1024 + i32(li);
+  var m = kLowest;
+  for (var k = 0; k < 4; k++) {
+    let idx = base + k * 256;
+    if (idx < n) { m = max(m, f32(l[idx])); }
+  }
+  s_max[li] = m;
+  workgroupBarrier();
+  for (var off = 128u; off > 0u; off >>= 1u) {
+    if (li < off) { s_max[li] = max(s_max[li], s_max[li + off]); }
+    workgroupBarrier();
+  }
+  if (li == 0u) { partial[b] = s_max[0]; }
+}
+
+//@kernel k_softmax_block_sum_blk
+//@entry
+// Coalesced workgroup sum of exp(l - max) over 1024 elements per block.
+@group(0) @binding(1) var<storage, read> l: array<real>;
+@group(0) @binding(2) var<storage, read> stats: array<f32>;
+@group(0) @binding(3) var<storage, read_write> partial: array<f32>;
+var<workgroup> s_sum: array<f32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let b = i32(wg.x);
+  let base = b * 1024 + i32(li);
+  let m = stats[0];
+  var sum = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let idx = base + k * 256;
+    if (idx < n) { sum += exp(f32(l[idx]) - m); }
+  }
+  s_sum[li] = sum;
+  workgroupBarrier();
+  for (var off = 128u; off > 0u; off >>= 1u) {
+    if (li < off) { s_sum[li] += s_sum[li + off]; }
+    workgroupBarrier();
+  }
+  if (li == 0u) { partial[b] = s_sum[0]; }
 }
 
 //@kernel k_softmax_prob
@@ -1448,6 +2808,39 @@ fn run(b: i32) {
   partial[b] = sum;
 }
 
+//@kernel k_moments_block_blk
+//@entry
+// Coalesced workgroup reduction over 1024 elements per block: mode 0 sums v, mode 1 sums (v - mean)^2.
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read> stats: array<f32>;
+@group(0) @binding(3) var<storage, read_write> partial: array<f32>;
+var<workgroup> s_sum: array<f32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = pi(0u);
+  let mode = pi(1u);
+  let b = i32(wg.x);
+  let base = b * 1024 + i32(li);
+  var mean = 0.0;
+  if (mode != 0) { mean = div_rn(stats[0], f32(n)); }
+  var sum = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let idx = base + k * 256;
+    if (idx < n) {
+      let x = v[idx];
+      let d = x - mean;
+      sum += select(x, d * d, mode != 0);
+    }
+  }
+  s_sum[li] = sum;
+  workgroupBarrier();
+  for (var off = 128u; off > 0u; off >>= 1u) {
+    if (li < off) { s_sum[li] += s_sum[li + off]; }
+    workgroupBarrier();
+  }
+  if (li == 0u) { partial[b] = s_sum[0]; }
+}
+
 //@kernel k_moments_total
 @group(0) @binding(1) var<storage, read> partial: array<f32>;
 @group(0) @binding(2) var<storage, read_write> stats: array<f32>;
@@ -1527,6 +2920,95 @@ fn run(i: i32) {
   }
   for (var t = 0; t < $T; t++) {
     if (oc0 + t < cout) { out[(oc0 + t) * ohw + pix] = real(activate(acc[t / 4][t % 4], act)); }
+  }
+}
+
+//@kernel k_conv3x3_s2_smem
+//@entry
+// Shared-memory tiled stride-2 3x3 convolution: 16x16 output tile (16x16 workgroup),
+// 2 input channels per tile, T output channels per thread ($T in {4, 8, 16}).
+// Workgroup storage: 2*33*33*4 + 18*4*16 = 9,864 bytes (< 16 KB).
+@group(0) @binding(1) var<storage, read> x: array<real>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<real>>;
+@group(0) @binding(3) var<storage, read> bias: array<real>;
+@group(0) @binding(4) var<storage, read_write> out: array<real>;
+var<workgroup> s_in: array<f32, 2178>;
+var<workgroup> s_w: array<vec4<f32>, 18 * $T4>;
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let has_bias = pi(0u);
+  let cin = pi(1u);
+  let cout = pi(2u);
+  let h = pi(3u);
+  let w = pi(4u);
+  let oh = pi(5u);
+  let ow = pi(6u);
+  let act = pi(7u);
+  let ohw = oh * ow;
+  let blocks = (cout + $T - 1) / $T;
+  let ob = i32(wg.z);
+  let oc0 = ob * $T;
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let tid = ty * 16 + tx;
+  let ox0 = i32(wg.x) * 16;
+  let oy0 = i32(wg.y) * 16;
+
+  var acc: array<vec4<f32>, $T4>;
+  for (var t = 0; t < $T; t++) {
+    var b = 0.0;
+    if (has_bias != 0 && oc0 + t < cout) { b = f32(bias[oc0 + t]); }
+    acc[t / 4][t % 4] = b;
+  }
+
+  for (var ic0 = 0; ic0 < cin; ic0 += 2) {
+    let nch = min(2, cin - ic0);
+    let in_total = nch * 1089;
+    for (var idx = tid; idx < in_total; idx += 256) {
+      let ch = idx / 1089;
+      let rem = idx - ch * 1089;
+      let ly = rem / 33;
+      let lx = rem - ly * 33;
+      let ic = ic0 + ch;
+      let sy = 2 * oy0 - 1 + ly;
+      let sx = 2 * ox0 - 1 + lx;
+      var v = 0.0;
+      if (sy >= 0 && sy < h && sx >= 0 && sx < w) {
+        v = f32(x[(ic * h + sy) * w + sx]);
+      }
+      s_in[idx] = v;
+    }
+    let w_total = nch * 9 * $T4;
+    for (var idx = tid; idx < w_total; idx += 256) {
+      let tap = idx / $T4;
+      let q = idx % $T4;
+      let ic = ic0 + tap / 9;
+      s_w[idx] = vec4<f32>(weight[((ic * 9 + tap % 9) * blocks + ob) * $T4 + q]);
+    }
+    workgroupBarrier();
+
+    for (var ch = 0; ch < nch; ch++) {
+      let base = ch * 1089;
+      let wbase = ch * 9 * $T4;
+      for (var ky = 0; ky < 3; ky++) {
+        let row = base + (2 * ty + ky) * 33 + 2 * tx;
+        for (var kx = 0; kx < 3; kx++) {
+          let v = vec4<f32>(s_in[row + kx]);
+          let wp = wbase + (ky * 3 + kx) * $T4;
+          for (var q = 0; q < $T4; q++) { acc[q] = mac(acc[q], s_w[wp + q], v); }
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+
+  let oy = oy0 + ty;
+  let ox = ox0 + tx;
+  if (oy < oh && ox < ow) {
+    let pix = oy * ow + ox;
+    for (var t = 0; t < $T; t++) {
+      if (oc0 + t < cout) { out[(oc0 + t) * ohw + pix] = real(activate(acc[t / 4][t % 4], act)); }
+    }
   }
 }
 

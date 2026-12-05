@@ -33,6 +33,7 @@
 // when the backend is destroyed. Total times are meaningless in that mode, times per launch are not.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -152,6 +153,373 @@ __global__ void k_crop(const P* src, int c, int h, int w, int left, int top, int
   if (i >= c * ohw) return;
   int ch = i / ohw, y = (i % ohw) / ow, x = i % ow;
   dst[i] = src[(ch * h + y + top) * w + x + left];
+}
+
+// Mirror padding helper (needed by conv2d_reflect and pad_reflect).
+__device__ __forceinline__ int mirror(int i, int n) { return i < 0 ? -i : (i >= n ? 2 * (n - 1) - i : i); }
+
+// 2D shared-memory tiled 3x3 convolution (zero-pad or reflect-pad):
+// Block: (32, 4) = 128 threads; spatial tile: 64x8 (4 pixels/thread: (tx, tx+32) x (2*ty, 2*ty+1)).
+// Precomputes spatial offsets once outside the ic loop; preserves exact (ic, ky, kx) accumulation order.
+template <typename R, typename O, int T, bool Reflect>
+__global__ void k_conv3x3_smem(const R* __restrict__ x, const R* __restrict__ weight, const R* __restrict__ bias,
+                               int cin, int cout, int h, int w, int act, O* __restrict__ out) {
+  constexpr int kTileW = 64, kTileH = 8, kIcTile = 4;
+  __shared__ float s_in[kIcTile][kTileH + 2][kTileW + 2];
+  __shared__ float s_w[kIcTile][9][T];
+
+  const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 32 + tx;
+  const int ob = blockIdx.z, oc0 = ob * T;
+  const int blocks_oc = (cout + T - 1) / T;
+  const int bx0 = blockIdx.x * kTileW, by0 = blockIdx.y * kTileH;
+  const size_t hw = static_cast<size_t>(h) * w;
+
+  // Precompute spatial offsets for the 10x66 = 660 tile elements once outside the ic loop.
+  int l_off[6];
+  bool l_ok[6];
+  #pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const int idx = tid + k * 128;
+    if (idx < (kTileH + 2) * (kTileW + 2)) {
+      const int ly = idx / (kTileW + 2), lx = idx - ly * (kTileW + 2);
+      const int ry = by0 + ly - 1, rx = bx0 + lx - 1;
+      if constexpr (Reflect) {
+        l_off[k] = mirror(ry, h) * w + mirror(rx, w);
+        l_ok[k] = true;
+      } else {
+        const bool ok = ry >= 0 && ry < h && rx >= 0 && rx < w;
+        l_ok[k] = ok;
+        l_off[k] = ok ? (ry * w + rx) : 0;
+      }
+    } else {
+      l_off[k] = 0;
+      l_ok[k] = false;
+    }
+  }
+
+  float acc00[T], acc01[T], acc10[T], acc11[T];
+  #pragma unroll
+  for (int t = 0; t < T; ++t) {
+    const float bv = (bias && oc0 + t < cout) ? ld(bias[oc0 + t]) : 0.0f;
+    acc00[t] = bv;
+    acc01[t] = bv;
+    acc10[t] = bv;
+    acc11[t] = bv;
+  }
+
+  for (int ic0 = 0; ic0 < cin; ic0 += kIcTile) {
+    const int ic_cnt = min(kIcTile, cin - ic0);
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      const R* plane = x + static_cast<size_t>(ic0 + ic) * hw;
+      float* dst = &s_in[ic][0][0];
+      #pragma unroll
+      for (int k = 0; k < 6; ++k) {
+        const int idx = tid + k * 128;
+        if (idx < (kTileH + 2) * (kTileW + 2)) dst[idx] = l_ok[k] ? ld(plane[l_off[k]]) : 0.0f;
+      }
+    }
+    const int total_w = ic_cnt * 9 * T;
+    for (int idx = tid; idx < total_w; idx += 128) {
+      const int t = idx % T, tmp = idx / T, tap = tmp % 9, ic = tmp / 9;
+      s_w[ic][tap][t] = ld(weight[(static_cast<size_t>((ic0 + ic) * 9 + tap) * blocks_oc + ob) * T + t]);
+    }
+    __syncthreads();
+
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      #pragma unroll
+      for (int ky = 0; ky < 3; ++ky) {
+        #pragma unroll
+        for (int kx = 0; kx < 3; ++kx) {
+          const float u0 = s_in[ic][2 * ty + ky][tx + kx];
+          const float v0 = s_in[ic][2 * ty + ky][tx + 32 + kx];
+          const float u1 = s_in[ic][2 * ty + 1 + ky][tx + kx];
+          const float v1 = s_in[ic][2 * ty + 1 + ky][tx + 32 + kx];
+          const float* wp = s_w[ic][ky * 3 + kx];
+          #pragma unroll
+          for (int t = 0; t < T; ++t) {
+            const float wt = wp[t];
+            acc00[t] = mac<R>(acc00[t], wt, u0);
+            acc01[t] = mac<R>(acc01[t], wt, v0);
+            acc10[t] = mac<R>(acc10[t], wt, u1);
+            acc11[t] = mac<R>(acc11[t], wt, v1);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const int x0 = bx0 + tx, x1 = x0 + 32;
+  const int y0 = by0 + 2 * ty, y1 = y0 + 1;
+  if (y0 < h) {
+    if (x0 < w) {
+      const size_t pix = static_cast<size_t>(y0) * w + x0;
+      #pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix, activate(acc00[t], act));
+    }
+    if (x1 < w) {
+      const size_t pix = static_cast<size_t>(y0) * w + x1;
+      #pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix, activate(acc01[t], act));
+    }
+  }
+  if (y1 < h) {
+    if (x0 < w) {
+      const size_t pix = static_cast<size_t>(y1) * w + x0;
+      #pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix, activate(acc10[t], act));
+    }
+    if (x1 < w) {
+      const size_t pix = static_cast<size_t>(y1) * w + x1;
+      #pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix, activate(acc11[t], act));
+    }
+  }
+}
+
+// 2D shared-weight + 2-pixel register-tiled 1x1 convolution / deform sum.
+// Block: 256 threads; tile: 512 pixels, T output channels per thread.
+template <typename R, typename O, int T>
+__global__ void k_conv1x1_smem(const R* __restrict__ x, const R* __restrict__ weight, const R* __restrict__ bias,
+                               int taps, int cout, int hw, int act, O* __restrict__ out) {
+  constexpr int kKTile = 32;
+  __shared__ float s_w[kKTile][T];
+
+  const int tid = threadIdx.x;
+  const int ob = blockIdx.y, oc0 = ob * T;
+  const int blocks_oc = (cout + T - 1) / T;
+  const int pix0 = blockIdx.x * 512 + tid;
+  const int pix1 = pix0 + 256;
+  const bool v0_ok = pix0 < hw, v1_ok = pix1 < hw;
+
+  float acc0[T], acc1[T];
+  #pragma unroll
+  for (int t = 0; t < T; ++t) {
+    float bv = (bias && oc0 + t < cout) ? ld(bias[oc0 + t]) : 0.0f;
+    acc0[t] = bv;
+    acc1[t] = bv;
+  }
+
+  for (int k0 = 0; k0 < taps; k0 += kKTile) {
+    const int k_cnt = min(kKTile, taps - k0);
+    const int total_w = k_cnt * T;
+    for (int idx = tid; idx < total_w; idx += 256) {
+      const int t = idx % T, k = idx / T;
+      s_w[k][t] = ld(weight[(static_cast<size_t>(k0 + k) * blocks_oc + ob) * T + t]);
+    }
+    __syncthreads();
+
+    for (int k = 0; k < k_cnt; ++k) {
+      const R* plane = x + static_cast<size_t>(k0 + k) * hw;
+      const float v0 = v0_ok ? ld(plane[pix0]) : 0.0f;
+      const float v1 = v1_ok ? ld(plane[pix1]) : 0.0f;
+      const float* wp = s_w[k];
+      #pragma unroll
+      for (int t = 0; t < T; ++t) {
+        const float wt = wp[t];
+        acc0[t] = mac<R>(acc0[t], wt, v0);
+        acc1[t] = mac<R>(acc1[t], wt, v1);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (v0_ok) {
+    #pragma unroll
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix0, activate(acc0[t], act));
+  }
+  if (v1_ok) {
+    #pragma unroll
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix1, activate(acc1[t], act));
+  }
+}
+
+// Turing+ (sm_70+) Tensor Core WMMA FP16->FP32 3x3 convolution (zero-pad or reflect-pad).
+// Block: 128 threads (4 warps); spatial tile: 32 x 4 = 128 pixels (2 x 64); channel tile: BM = 16 or 32.
+// Uses existing param_tiled(weight, 16) layout: w[(tap * blocks16 + ob16) * 16 + oc].
+template <int BM, bool Reflect>
+__global__ void k_conv3x3_wmma(const __half* __restrict__ x, const __half* __restrict__ weight,
+                               const __half* __restrict__ bias, int cin, int cout, int h, int w, int act,
+                               __half* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  using namespace nvcuda::wmma;
+  constexpr int kTileW = 32, kTileH = 4, kSmemW = 36;  // 34 padded to 36
+  constexpr int kWarpsM = BM / 16;                     // 1 or 2
+  __shared__ __half s_in[16][kTileH + 2][kSmemW];      // 6.75 KB
+  __shared__ __half s_a[16][BM];                       // 0.5-1 KB (col-major M x K: s_a[k][m])
+  __shared__ __half s_b[16][128];                      // 4 KB (row-major K x N: s_b[k][n])
+  __shared__ float s_c[BM][64];                        // 4-8 KB (reused for 2 halves of 64 pixels)
+
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int bx0 = blockIdx.x * kTileW, by0 = blockIdx.y * kTileH;
+  const int oc0 = blockIdx.z * BM;
+  const int blocks16 = (cout + 15) / 16;
+  const size_t hw = static_cast<size_t>(h) * w;
+
+  fragment<accumulator, 16, 16, 16, float> c_frag0[kWarpsM], c_frag1[kWarpsM];
+  #pragma unroll
+  for (int m = 0; m < kWarpsM; ++m) {
+    fill_fragment(c_frag0[m], 0.0f);
+    fill_fragment(c_frag1[m], 0.0f);
+  }
+
+  for (int ic0 = 0; ic0 < cin; ic0 += 16) {
+    const int ic_cnt = min(16, cin - ic0);
+    // Load [16][6][34] halo tile into s_in.
+    for (int idx = tid; idx < 16 * (kTileH + 2) * 34; idx += 128) {
+      const int lx = idx % 34, rem = idx / 34, ly = rem % (kTileH + 2), ic = rem / (kTileH + 2);
+      __half val = __float2half(0.0f);
+      if (ic < ic_cnt) {
+        int sy = by0 + ly - 1, sx = bx0 + lx - 1;
+        if constexpr (Reflect) {
+          sy = mirror(sy, h);
+          sx = mirror(sx, w);
+          val = x[static_cast<size_t>(ic0 + ic) * hw + static_cast<size_t>(sy) * w + sx];
+        } else if (sy >= 0 && sy < h && sx >= 0 && sx < w) {
+          val = x[static_cast<size_t>(ic0 + ic) * hw + static_cast<size_t>(sy) * w + sx];
+        }
+      }
+      s_in[ic][ly][lx] = val;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int ky = 0; ky < 3; ++ky) {
+      #pragma unroll
+      for (int kx = 0; kx < 3; ++kx) {
+        const int tap_off = ky * 3 + kx;
+        // Pack s_b[16][128] from s_in (n = ty * 32 + tx, ty in 0..3).
+        for (int idx = tid; idx < 16 * 128; idx += 128) {
+          const int n = idx & 127, ic = idx >> 7;
+          const int ty = n >> 5, tx = n & 31;
+          s_b[ic][n] = s_in[ic][ty + ky][tx + kx];
+        }
+        // Load s_a[16][BM] from param_tiled(weight, 16).
+        for (int idx = tid; idx < 16 * BM; idx += 128) {
+          const int m = idx % BM, ic = idx / BM;
+          const int ob16 = (oc0 + m) >> 4, loc = m & 15;
+          __half wv = __float2half(0.0f);
+          if (ic < ic_cnt && ob16 < blocks16)
+            wv = weight[(static_cast<size_t>((ic0 + ic) * 9 + tap_off) * blocks16 + ob16) * 16 + loc];
+          s_a[ic][m] = wv;
+        }
+        __syncthreads();
+
+        fragment<matrix_b, 16, 16, 16, __half, row_major> b_frag0, b_frag1;
+        load_matrix_sync(b_frag0, &s_b[0][warp_id * 16], 128);
+        load_matrix_sync(b_frag1, &s_b[0][64 + warp_id * 16], 128);
+        #pragma unroll
+        for (int m = 0; m < kWarpsM; ++m) {
+          fragment<matrix_a, 16, 16, 16, __half, col_major> a_frag;
+          load_matrix_sync(a_frag, &s_a[0][m * 16], BM);
+          mma_sync(c_frag0[m], a_frag, b_frag0, c_frag0[m]);
+          mma_sync(c_frag1[m], a_frag, b_frag1, c_frag1[m]);
+        }
+        __syncthreads();
+      }
+    }
+  }
+
+  // Store first 64 pixels (ty = 0, 1).
+  #pragma unroll
+  for (int m = 0; m < kWarpsM; ++m) store_matrix_sync(&s_c[m * 16][warp_id * 16], c_frag0[m], 64, mem_row_major);
+  __syncthreads();
+  for (int idx = tid; idx < BM * 64; idx += 128) {
+    const int n = idx & 63, m = idx >> 6;
+    const int oc = oc0 + m;
+    if (oc >= cout) continue;
+    const int y = by0 + (n >> 5), xo = bx0 + (n & 31);
+    if (y < h && xo < w) {
+      float v = s_c[m][n] + (bias ? ld(bias[oc]) : 0.0f);
+      out[static_cast<size_t>(oc) * hw + static_cast<size_t>(y) * w + xo] = __float2half(activate(v, act));
+    }
+  }
+  __syncthreads();
+  // Store second 64 pixels (ty = 2, 3).
+  #pragma unroll
+  for (int m = 0; m < kWarpsM; ++m) store_matrix_sync(&s_c[m * 16][warp_id * 16], c_frag1[m], 64, mem_row_major);
+  __syncthreads();
+  for (int idx = tid; idx < BM * 64; idx += 128) {
+    const int n = idx & 63, m = idx >> 6;
+    const int oc = oc0 + m;
+    if (oc >= cout) continue;
+    const int y = by0 + 2 + (n >> 5), xo = bx0 + (n & 31);
+    if (y < h && xo < w) {
+      float v = s_c[m][n] + (bias ? ld(bias[oc]) : 0.0f);
+      out[static_cast<size_t>(oc) * hw + static_cast<size_t>(y) * w + xo] = __float2half(activate(v, act));
+    }
+  }
+#endif
+}
+
+// Turing+ (sm_70+) Tensor Core WMMA FP16->FP32 1x1 conv / deform_sum: C[cout, hw] = W * X[taps, hw].
+// Uses param_tiled(weight, 16). Block: 128 threads (4 warps), tile: BM(16 or 32) x 64 pixels.
+template <int BM>
+__global__ void k_conv1x1_wmma(const __half* __restrict__ x, const __half* __restrict__ weight,
+                               const __half* __restrict__ bias, int taps, int cout, int hw, int act,
+                               __half* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  using namespace nvcuda::wmma;
+  constexpr int kWarpsM = BM / 16;
+  __shared__ __half s_a[16][BM];
+  __shared__ __half s_b[16][64];
+  __shared__ float s_c[BM][64];
+
+  const int tid = threadIdx.x, warp_id = tid >> 5;
+  const int pix0 = blockIdx.x * 64, oc0 = blockIdx.y * BM;
+  const int blocks16 = (cout + 15) / 16;
+
+  fragment<accumulator, 16, 16, 16, float> c_frag[kWarpsM];
+  #pragma unroll
+  for (int m = 0; m < kWarpsM; ++m) fill_fragment(c_frag[m], 0.0f);
+
+  for (int k0 = 0; k0 < taps; k0 += 16) {
+    const int k_cnt = min(16, taps - k0);
+    for (int idx = tid; idx < 16 * 64; idx += 128) {
+      const int n = idx & 63, k = idx >> 6;
+      const int pix = pix0 + n;
+      s_b[k][n] = (k < k_cnt && pix < hw) ? x[static_cast<size_t>(k0 + k) * hw + pix] : __float2half(0.0f);
+    }
+    for (int idx = tid; idx < 16 * BM; idx += 128) {
+      const int m = idx % BM, k = idx / BM;
+      const int ob16 = (oc0 + m) >> 4, loc = m & 15;
+      s_a[k][m] = (k < k_cnt && ob16 < blocks16)
+                      ? weight[(static_cast<size_t>(k0 + k) * blocks16 + ob16) * 16 + loc]
+                      : __float2half(0.0f);
+    }
+    __syncthreads();
+
+    fragment<matrix_b, 16, 16, 16, __half, row_major> b_frag;
+    load_matrix_sync(b_frag, &s_b[0][warp_id * 16], 64);
+    #pragma unroll
+    for (int m = 0; m < kWarpsM; ++m) {
+      fragment<matrix_a, 16, 16, 16, __half, col_major> a_frag;
+      load_matrix_sync(a_frag, &s_a[0][m * 16], BM);
+      mma_sync(c_frag[m], a_frag, b_frag, c_frag[m]);
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int m = 0; m < kWarpsM; ++m) store_matrix_sync(&s_c[m * 16][warp_id * 16], c_frag[m], 64, mem_row_major);
+  __syncthreads();
+
+  for (int idx = tid; idx < BM * 64; idx += 128) {
+    const int n = idx & 63, m = idx >> 6;
+    const int oc = oc0 + m, pix = pix0 + n;
+    if (oc < cout && pix < hw) {
+      float v = s_c[m][n] + (bias ? ld(bias[oc]) : 0.0f);
+      out[static_cast<size_t>(oc) * hw + pix] = __float2half(activate(v, act));
+    }
+  }
+#endif
 }
 
 // General convolution, one thread per output value; weights [cout][cin][k][k]. Used for kernel sizes
@@ -357,6 +725,105 @@ __device__ __forceinline__ float part_value(const R* m, const PyramidArgs& a, in
          t.h1 * (t.w0 * ld(plane[t.i10]) + t.w1 * ld(plane[t.i11]));
 }
 
+template <typename R, int T>
+__device__ __forceinline__ void pyramid_accum_part(const R* __restrict__ mp, const PyramidArgs& a, int p, int base,
+                                                   int X0, int X1, int Y, bool ok0, bool ok1,
+                                                   const float* __restrict__ s_w, float acc0[T], float acc1[T]) {
+  const int cp = a.c[p];
+  if (cp == 0) return;
+  const size_t pplane = static_cast<size_t>(a.h[p]) * a.w[p];
+  if (a.scale[p] == 1) {
+    const int idx0 = ok0 ? Y * a.w[p] + X0 : 0;
+    const int idx1 = ok1 ? Y * a.w[p] + X1 : 0;
+    for (int ch = 0; ch < cp; ++ch) {
+      const R* pl = mp + static_cast<size_t>(ch) * pplane;
+      const float v0 = ok0 ? ld(pl[idx0]) : 0.0f;
+      const float v1 = ok1 ? ld(pl[idx1]) : 0.0f;
+      const float* wp = s_w + (base + ch) * T;
+      #pragma unroll
+      for (int t = 0; t < T; ++t) {
+        const float wt = wp[t];
+        acc0[t] = mac<R>(acc0[t], wt, v0);
+        acc1[t] = mac<R>(acc1[t], wt, v1);
+      }
+    }
+    return;
+  }
+  const Taps t0 = ok0 ? part_taps(a, p, X0, Y) : Taps{};
+  const Taps t1 = ok1 ? part_taps(a, p, X1, Y) : Taps{};
+  for (int ch = 0; ch < cp; ++ch) {
+    const R* pl = mp + static_cast<size_t>(ch) * pplane;
+    const float v0 = ok0 ? (t0.h0 * (t0.w0 * ld(pl[t0.i00]) + t0.w1 * ld(pl[t0.i01])) +
+                            t0.h1 * (t0.w0 * ld(pl[t0.i10]) + t0.w1 * ld(pl[t0.i11])))
+                         : 0.0f;
+    const float v1 = ok1 ? (t1.h0 * (t1.w0 * ld(pl[t1.i00]) + t1.w1 * ld(pl[t1.i01])) +
+                            t1.h1 * (t1.w0 * ld(pl[t1.i10]) + t1.w1 * ld(pl[t1.i11])))
+                         : 0.0f;
+    const float* wp = s_w + (base + ch) * T;
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+      const float wt = wp[t];
+      acc0[t] = mac<R>(acc0[t], wt, v0);
+      acc1[t] = mac<R>(acc1[t], wt, v1);
+    }
+  }
+}
+
+// 1x1 convolution on a pyramid with shared-memory weights and 2 horizontal pixels per thread.
+// Block: 32 x 8 = 256 threads; tile: 64 x 8 pixels, ob = blockIdx.z.
+template <typename R, typename O, int T>
+__global__ void k_conv1x1_pyramid_smem(const R* __restrict__ p0, const R* __restrict__ p1, const R* __restrict__ p2,
+                                       const R* __restrict__ p3, PyramidArgs a, const R* __restrict__ weight,
+                                       const R* __restrict__ bias, int cout, int act, O* __restrict__ out) {
+  __shared__ float s_w[kMaxPyramidC * T];
+  const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 32 + tx;
+  const int ob = blockIdx.z, oc0 = ob * T;
+  const int blocks_oc = (cout + T - 1) / T;
+  const int total_c = a.c[0] + a.c[1] + a.c[2] + a.c[3];
+
+  for (int idx = tid; idx < total_c * T; idx += 256) {
+    const int t = idx % T, ch = idx / T;
+    s_w[idx] = ld(weight[(static_cast<size_t>(ch) * blocks_oc + ob) * T + t]);
+  }
+  __syncthreads();
+
+  const int Y = blockIdx.y * 8 + ty;
+  if (Y >= a.H) return;
+  const int X0 = blockIdx.x * 64 + tx, X1 = X0 + 32;
+  const bool ok0 = X0 < a.W, ok1 = X1 < a.W;
+  if (!ok0 && !ok1) return;
+
+  float acc0[T], acc1[T];
+  #pragma unroll
+  for (int t = 0; t < T; ++t) {
+    float bv = (bias && oc0 + t < cout) ? ld(bias[oc0 + t]) : 0.0f;
+    acc0[t] = bv;
+    acc1[t] = bv;
+  }
+  int base = 0;
+  pyramid_accum_part<R, T>(p0, a, 0, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+  base += a.c[0];
+  pyramid_accum_part<R, T>(p1, a, 1, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+  base += a.c[1];
+  pyramid_accum_part<R, T>(p2, a, 2, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+  base += a.c[2];
+  pyramid_accum_part<R, T>(p3, a, 3, base, X0, X1, Y, ok0, ok1, s_w, acc0, acc1);
+
+  const size_t hw = static_cast<size_t>(a.H) * a.W;
+  if (ok0) {
+    const size_t pix = static_cast<size_t>(Y) * a.W + X0;
+    #pragma unroll
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix, activate(acc0[t], act));
+  }
+  if (ok1) {
+    const size_t pix = static_cast<size_t>(Y) * a.W + X1;
+    #pragma unroll
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * hw + pix, activate(acc1[t], act));
+  }
+}
+
 // 1x1 convolution on a pyramid, T output channels per thread; same accumulation order as
 // k_conv2d_tile<T, 1> on the stored pyramid, tap-major weights. Grid: ceil(cout / T) * H * W.
 template <typename R, typename O, int T>
@@ -424,6 +891,36 @@ __global__ void k_max_filter(const float* src, int w, int h, int r, int dir, flo
   dst[i] = m;
 }
 
+// Single-pass 2D shared-memory (2r+1)x(2r+1) max filter (r <= 4), 32x8 output tile.
+__global__ void k_max_filter_2d(const float* __restrict__ src, int w, int h, int r, float* __restrict__ dst) {
+  __shared__ float s_tile[16 * 40];
+  __shared__ float s_row[16 * 32];
+  const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 32 + tx;
+  const int x0 = blockIdx.x * 32, y0 = blockIdx.y * 8;
+  const int tw = 32 + 2 * r, th = 8 + 2 * r, total = tw * th;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int ly = idx / tw, lx = idx - ly * tw;
+    const int sy = min(max(y0 + ly - r, 0), h - 1);
+    const int sx = min(max(x0 + lx - r, 0), w - 1);
+    s_tile[idx] = src[sy * w + sx];
+  }
+  __syncthreads();
+  const int win = 2 * r + 1;
+  for (int ly = ty; ly < th; ly += 8) {
+    const int base = ly * tw + tx;
+    float m = s_tile[base];
+    for (int dx = 1; dx < win; ++dx) m = fmaxf(m, s_tile[base + dx]);
+    s_row[ly * 32 + tx] = m;
+  }
+  __syncthreads();
+  const int y = y0 + ty, x = x0 + tx;
+  if (y < h && x < w) {
+    float m = s_row[ty * 32 + tx];
+    for (int dy = 1; dy < win; ++dy) m = fmaxf(m, s_row[(ty + dy) * 32 + tx]);
+    dst[y * w + x] = m;
+  }
+}
+
 // mask = 1 where the score is the maximum of its window.
 __global__ void k_nms_init(const float* s, const float* pooled, int n, float* mask) {
   int i = thread_index();
@@ -467,46 +964,175 @@ __global__ void k_sum_sequential(const float* v, int n, float* out) {
 
 __device__ __forceinline__ bool selected(float v, int mode, float th) { return mode == kGreater ? v > th : v == th; }
 
-// Ordered compaction of {i : selected(v[i])}, three steps.
-// 1. One thread per block of kScanBlock elements counts the selected elements.
-__global__ void k_select_count(const float* v, int n, int mode, float th, unsigned* counts) {
-  int b = thread_index(), begin = b * kScanBlock;
-  if (begin >= n) return;
-  int end = min(n, begin + kScanBlock);
-  unsigned count = 0;
-  for (int i = begin; i < end; ++i) count += selected(v[i], mode, th) ? 1u : 0u;
-  counts[b] = count;
-}
-// 2. Exclusive prefix sum over the block counts, in place, in one thread (a few thousand blocks).
-//    counts[blocks] receives the total.
-__global__ void k_select_scan(unsigned* counts, int blocks) {
-  if (thread_index() != 0) return;
-  unsigned sum = 0;
-  for (int b = 0; b < blocks; ++b) {
-    unsigned c = counts[b];
-    counts[b] = sum;
-    sum += c;
+// Coalesced block-parallel count & write for ordered compaction (1 block of 256 threads per kScanBlock elements).
+__global__ void k_select_count_blk(const float* __restrict__ v, int n, int mode, float th, unsigned* __restrict__ counts) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  const int idx = b * kScanBlock + tid;
+  unsigned hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  // Warp reduce
+  for (int s = 16; s > 0; s >>= 1) hit += __shfl_down_sync(0xffffffffu, hit, s);
+  __shared__ unsigned warp_sums[8];
+  if ((tid & 31) == 0) warp_sums[tid >> 5] = hit;
+  __syncthreads();
+  if (tid == 0) {
+    unsigned total = 0;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) total += warp_sums[w];
+    counts[b] = total;
   }
-  counts[blocks] = sum;
-}
-// 3. One thread per block writes its indices at the block offset; only the first `limit` are kept.
-__global__ void k_select_write(const float* v, int n, int mode, float th, const unsigned* offsets, unsigned limit,
-                               int* out) {
-  int b = thread_index(), begin = b * kScanBlock;
-  if (begin >= n) return;
-  int end = min(n, begin + kScanBlock);
-  unsigned pos = offsets[b];
-  for (int i = begin; i < end && pos < limit; ++i)
-    if (selected(v[i], mode, th)) out[pos++] = i;
 }
 
-// Radix select: histogram of 16 bits of the float bits, over the values whose higher bits equal `prefix`.
-// Values are non-negative, so the bit patterns order like the floats.
-__global__ void k_histogram(const float* v, int n, unsigned mask, unsigned prefix, int shift, unsigned* hist) {
-  int i = thread_index();
-  if (i >= n) return;
-  unsigned bits = __float_as_uint(v[i]);
-  if ((bits & mask) == prefix) atomicAdd(&hist[(bits >> shift) & 65535u], 1u);
+__global__ void k_select_write_blk(const float* __restrict__ v, int n, int mode, float th,
+                                   const unsigned* __restrict__ offsets, unsigned limit, int* __restrict__ out) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  const int idx = b * kScanBlock + tid;
+  const unsigned base = offsets[b];
+  if (base >= limit) return;
+  const unsigned hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  const unsigned mask = __ballot_sync(0xffffffffu, hit != 0u);
+  const unsigned lane = tid & 31;
+  const unsigned warp_rank = __popc(mask & ((1u << lane) - 1u));
+  __shared__ unsigned warp_totals[8];
+  if (lane == 0) warp_totals[tid >> 5] = __popc(mask);
+  __syncthreads();
+  unsigned warp_off = 0;
+  for (int w = 0; w < (tid >> 5); ++w) warp_off += warp_totals[w];
+  if (hit) {
+    unsigned pos = base + warp_off + warp_rank;
+    if (pos < limit) out[pos] = idx;
+  }
+}
+
+// Ordered compaction: parallel exclusive prefix sum over block counts in one 256-thread block.
+__global__ void k_select_scan_blk(unsigned* __restrict__ counts, int blocks) {
+  __shared__ unsigned s_tot[256];
+  const int tid = threadIdx.x;
+  const int chunk = (blocks + 255) / 256;
+  const int start = tid * chunk, end = min(blocks, start + chunk);
+  unsigned local_sum = 0;
+  for (int b = start; b < end; ++b) local_sum += counts[b];
+  s_tot[tid] = local_sum;
+  __syncthreads();
+  for (int off = 1; off < 256; off <<= 1) {
+    unsigned prev = tid >= off ? s_tot[tid - off] : 0u;
+    __syncthreads();
+    s_tot[tid] += prev;
+    __syncthreads();
+  }
+  unsigned run_sum = s_tot[tid] - local_sum;
+  for (int b = start; b < end; ++b) {
+    unsigned c = counts[b];
+    counts[b] = run_sum;
+    run_sum += c;
+  }
+  if (tid == 255) counts[blocks] = s_tot[255];
+}
+
+// Device-driven radix select: state[0]=prefix, state[1]=mask, state[2]=remaining, state[3]=above.
+__global__ void k_radix_init(unsigned* __restrict__ state, unsigned best) {
+  if (threadIdx.x == 0) {
+    state[0] = 0u;
+    state[1] = 0u;
+    state[2] = best;
+    state[3] = 0u;
+  }
+}
+
+__global__ void k_histogram_dev(const float* __restrict__ v, int n, int shift, const unsigned* __restrict__ state,
+                                unsigned* __restrict__ hist) {
+  __shared__ unsigned s_zero;
+  if (threadIdx.x == 0) s_zero = 0u;
+  __syncthreads();
+  const unsigned prefix = state[0], mask = state[1];
+  const int base = blockIdx.x * 1024 + threadIdx.x;
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = base + k * 256;
+    if (i < n) {
+      unsigned bits = __float_as_uint(v[i]);
+      if ((bits & mask) == prefix) {
+        unsigned bin = (bits >> shift) & 65535u;
+        if (bin == 0u) atomicAdd(&s_zero, 1u);
+        else atomicAdd(&hist[bin], 1u);
+      }
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 && s_zero > 0u) atomicAdd(&hist[0], s_zero);
+}
+
+__global__ void k_radix_step(const unsigned* __restrict__ hist, unsigned* __restrict__ state, int shift,
+                             unsigned best) {
+  __shared__ unsigned s_blk[256];
+  const unsigned tid = threadIdx.x;
+  const unsigned grp = 255u - tid;
+  const unsigned b0 = grp * 256u;
+  unsigned sum = 0u;
+  for (unsigned k = 0u; k < 256u; ++k) sum += hist[b0 + k];
+  s_blk[tid] = sum;
+  __syncthreads();
+  if (tid == 0u) {
+    unsigned rem = state[2];
+    unsigned g = 0u;
+    while (g < 255u && s_blk[g] < rem) {
+      rem -= s_blk[g];
+      ++g;
+    }
+    const unsigned tgrp = 255u - g;
+    const unsigned lo = tgrp * 256u;
+    unsigned bin = lo + 255u;
+    while (bin > lo && hist[bin] < rem) {
+      rem -= hist[bin];
+      --bin;
+    }
+    state[0] |= (bin << shift);
+    state[1] |= (65535u << shift);
+    state[2] = rem;
+    state[3] = best - rem;
+  }
+}
+
+__global__ void k_select_count_blk_dev(const float* __restrict__ v, int n, int mode, const unsigned* __restrict__ state,
+                                       unsigned* __restrict__ counts) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  const int idx = b * kScanBlock + tid;
+  const float th = __uint_as_float(state[0]);
+  unsigned hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  for (int s = 16; s > 0; s >>= 1) hit += __shfl_down_sync(0xffffffffu, hit, s);
+  __shared__ unsigned warp_sums[8];
+  if ((tid & 31) == 0) warp_sums[tid >> 5] = hit;
+  __syncthreads();
+  if (tid == 0) {
+    unsigned total = 0;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) total += warp_sums[w];
+    counts[b] = total;
+  }
+}
+
+__global__ void k_select_write_blk_dev(const float* __restrict__ v, int n, int mode,
+                                       const unsigned* __restrict__ offsets, const unsigned* __restrict__ state,
+                                       int* __restrict__ out) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  const int idx = b * kScanBlock + tid;
+  const float th = __uint_as_float(state[0]);
+  const unsigned limit = mode == kGreater ? state[3] : state[2];
+  const int out_off = mode == kGreater ? 0 : static_cast<int>(state[3]);
+  const unsigned base = offsets[b];
+  if (base >= limit) return;
+  const unsigned hit = (idx < n && selected(v[idx], mode, th)) ? 1u : 0u;
+  const unsigned mask = __ballot_sync(0xffffffffu, hit != 0u);
+  const unsigned lane = tid & 31;
+  const unsigned warp_rank = __popc(mask & ((1u << lane) - 1u));
+  __shared__ unsigned warp_totals[8];
+  if (lane == 0) warp_totals[tid >> 5] = __popc(mask);
+  __syncthreads();
+  unsigned warp_off = 0;
+  for (int w = 0; w < (tid >> 5); ++w) warp_off += warp_totals[w];
+  if (hit) {
+    unsigned pos = base + warp_off + warp_rank;
+    if (pos < limit) out[out_off + static_cast<int>(pos)] = idx;
+  }
 }
 
 // Rank sort of k indices by (value descending, index ascending). One thread per element counts the
@@ -672,15 +1298,410 @@ __global__ void k_sddh_aggregate_tile(const float* feat, int n, int mc, int dim,
     if (j0 + q < dim) desc[static_cast<size_t>(i) * dim + j0 + q] = acc[q];
 }
 
-// L2 normalization of each descriptor. One thread per keypoint.
-__global__ void k_normalize_rows(float* desc, int n, int dim) {
-  int i = thread_index();
+// Shared-memory tiled float32 GEMM: C[M][N] = A[M][K] * B[K][N] (row-major), optional SELU activation.
+// Block: 16 x 16 = 256 threads; tile: 32 x 32 outputs (2x2 per thread), BK = 16.
+// Used for SDDH sf ([n*M, C] * [C, C], Selu=true) and aggregate ([n, M*C] * [M*C, dim], Selu=false).
+template <typename R, bool Selu>
+__global__ void k_sddh_gemm(const float* __restrict__ A, const float* __restrict__ B, int M, int N, int K,
+                            float* __restrict__ C) {
+  __shared__ float sA[32][17];
+  __shared__ float sB[16][33];
+
+  const int tx = threadIdx.x, ty = threadIdx.y;  // 0..15, 0..15
+  const int row0 = blockIdx.y * 32 + ty * 2;
+  const int col0 = blockIdx.x * 32 + tx * 2;
+  float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    // Load A[row0..row0+1][k0+tx] (each thread loads 2 elements).
+    const int k_a = k0 + tx;
+    sA[ty * 2][tx] = (row0 < M && k_a < K) ? A[static_cast<size_t>(row0) * K + k_a] : 0.0f;
+    sA[ty * 2 + 1][tx] = (row0 + 1 < M && k_a < K) ? A[static_cast<size_t>(row0 + 1) * K + k_a] : 0.0f;
+    // Load B[k0+ty][col0..col0+1] (each thread loads 2 elements).
+    const int k_b = k0 + ty;
+    sB[ty][tx * 2] = (k_b < K && col0 < N) ? B[static_cast<size_t>(k_b) * N + col0] : 0.0f;
+    sB[ty][tx * 2 + 1] = (k_b < K && col0 + 1 < N) ? B[static_cast<size_t>(k_b) * N + col0 + 1] : 0.0f;
+    __syncthreads();
+
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const float a0 = sA[ty * 2][k], a1 = sA[ty * 2 + 1][k];
+      const float b0 = sB[k][tx * 2], b1 = sB[k][tx * 2 + 1];
+      c00 = mac<R>(c00, a0, b0);
+      c01 = mac<R>(c01, a0, b1);
+      c10 = mac<R>(c10, a1, b0);
+      c11 = mac<R>(c11, a1, b1);
+    }
+    __syncthreads();
+  }
+
+  if constexpr (Selu) {
+    c00 = selu(c00), c01 = selu(c01), c10 = selu(c10), c11 = selu(c11);
+  }
+  if (row0 < M && col0 < N) C[static_cast<size_t>(row0) * N + col0] = c00;
+  if (row0 < M && col0 + 1 < N) C[static_cast<size_t>(row0) * N + col0 + 1] = c01;
+  if (row0 + 1 < M && col0 < N) C[static_cast<size_t>(row0 + 1) * N + col0] = c10;
+  if (row0 + 1 < M && col0 + 1 < N) C[static_cast<size_t>(row0 + 1) * N + col0 + 1] = c11;
+}
+
+// Fast coalesced shared-memory transpose CHW [c, hw] -> HWC [hw, c] (32x32 tile).
+template <typename R>
+__global__ void k_chw_to_hwc(const R* __restrict__ src, int c, int hw, R* __restrict__ dst) {
+  __shared__ R tile[32][33];
+  const int tx = threadIdx.x, ty = threadIdx.y;  // 32 x 8 threads
+  const int p0 = blockIdx.x * 32, c0 = blockIdx.y * 32;
+  #pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const int ch = c0 + ty + j, pix = p0 + tx;
+    if (ch < c && pix < hw) tile[ty + j][tx] = src[static_cast<size_t>(ch) * hw + pix];
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const int pix = p0 + ty + j, ch = c0 + tx;
+    if (pix < hw && ch < c) dst[static_cast<size_t>(pix) * c + ch] = tile[tx][ty + j];
+  }
+}
+
+template <typename R>
+__device__ __forceinline__ float part_value_hwc(const R* m_hwc, int c_p, int ch, const Taps& t) {
+  if (t.direct) return ld(m_hwc[static_cast<size_t>(t.i00) * c_p + ch]);
+  return t.h0 * (t.w0 * ld(m_hwc[static_cast<size_t>(t.i00) * c_p + ch]) +
+                 t.w1 * ld(m_hwc[static_cast<size_t>(t.i01) * c_p + ch])) +
+         t.h1 * (t.w0 * ld(m_hwc[static_cast<size_t>(t.i10) * c_p + ch]) +
+                 t.w1 * ld(m_hwc[static_cast<size_t>(t.i11) * c_p + ch]));
+}
+
+// Zero-spill register-only warp kernel for the standard 4x32=128ch ALIKED pyramid (HWC parts).
+template <typename R>
+__global__ void k_sddh_patch_pyramid_hwc32(const R* __restrict__ p0, const R* __restrict__ p1,
+                                           const R* __restrict__ p2, const R* __restrict__ p3, PyramidArgs a, int h,
+                                           int w, const float* __restrict__ xy_norm, int n, int K,
+                                           float* __restrict__ patch) {
+  const int tid = thread_index();
+  const int t = tid >> 5, lane = tid & 31;
+  const int kk = K * K;
+  if (t >= n * kk) return;
+  const int i = t / kk, q = t % kk, lo = (K - 1) / 2;
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * static_cast<float>(w - 1);
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * static_cast<float>(h - 1);
+  const int px = static_cast<int>(kx) - lo + q % K, py = static_cast<int>(ky) - lo + q / K;
+  if (px < 0 || px >= w || py < 0 || py >= h) return;
+
+  const int X = px + a.left, Y = py + a.top;
+  const float v0 = part_value_hwc(p0, 32, lane, part_taps(a, 0, X, Y));
+  const float v1 = part_value_hwc(p1, 32, lane, part_taps(a, 1, X, Y));
+  const float v2 = part_value_hwc(p2, 32, lane, part_taps(a, 2, X, Y));
+  const float v3 = part_value_hwc(p3, 32, lane, part_taps(a, 3, X, Y));
+  float my_norm = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+  for (int s = 16; s > 0; s >>= 1) my_norm += __shfl_xor_sync(0xffffffffu, my_norm, s);
+  const float norm = fmaxf(sqrtf(my_norm), 1e-12f);
+
+  float* out = patch + static_cast<size_t>(t) * 128;
+  out[lane] = v0 / norm;
+  out[32 + lane] = v1 / norm;
+  out[64 + lane] = v2 / norm;
+  out[96 + lane] = v3 / norm;
+}
+
+template <typename R>
+__global__ void k_sddh_sample_pyramid_hwc32(const R* __restrict__ p0, const R* __restrict__ p1,
+                                            const R* __restrict__ p2, const R* __restrict__ p3, PyramidArgs a, int h,
+                                            int w, const float* __restrict__ xy_norm, const float* __restrict__ o1,
+                                            int n, int M, float* __restrict__ sampled) {
+  const int tid = thread_index();
+  const int t = tid >> 5, lane = tid & 31;
+  if (t >= n * M) return;
+  const int i = t / M, m = t % M;
+  const float wh[2] = {static_cast<float>(w - 1), static_cast<float>(h - 1)};
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * wh[0];
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1];
+  const float* off = o1 + static_cast<size_t>(i) * 2 * M;
+  float gx = 2.0f * (kx + off[m]) / wh[0] - 1.0f, gy = 2.0f * (ky + off[M + m]) / wh[1] - 1.0f;
+  gx = ((gx + 1.0f) / 2.0f) * wh[0], gy = ((gy + 1.0f) / 2.0f) * wh[1];
+  int bi[4];
+  float bw[4];
+  bilinear_setup(gx, gy, w, h, bi, bw);
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float wk = bw[k];
+    if (wk == 0.0f) continue;
+    const int X = bi[k] % w + a.left, Y = bi[k] / w + a.top;
+    const float v0 = part_value_hwc(p0, 32, lane, part_taps(a, 0, X, Y));
+    const float v1 = part_value_hwc(p1, 32, lane, part_taps(a, 1, X, Y));
+    const float v2 = part_value_hwc(p2, 32, lane, part_taps(a, 2, X, Y));
+    const float v3 = part_value_hwc(p3, 32, lane, part_taps(a, 3, X, Y));
+    float my_norm = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    for (int s = 16; s > 0; s >>= 1) my_norm += __shfl_xor_sync(0xffffffffu, my_norm, s);
+    const float norm = fmaxf(sqrtf(my_norm), 1e-12f);
+    a0 += wk * (v0 / norm);
+    a1 += wk * (v1 / norm);
+    a2 += wk * (v2 / norm);
+    a3 += wk * (v3 / norm);
+  }
+  float* out = sampled + static_cast<size_t>(t) * 128;
+  out[lane] = a0;
+  out[32 + lane] = a1;
+  out[64 + lane] = a2;
+  out[96 + lane] = a3;
+}
+
+// Warp-parallel normalized KxK patch on HWC-transposed pyramid parts: 1 warp per (keypoint, patch pixel).
+// 100% coalesced reads from HWC parts + pure FP32 warp reduction + 100% coalesced writes!
+template <typename R>
+__global__ void k_sddh_patch_pyramid_hwc(const R* __restrict__ p0, const R* __restrict__ p1,
+                                         const R* __restrict__ p2, const R* __restrict__ p3, PyramidArgs a, int h,
+                                         int w, const float* __restrict__ xy_norm, int n, int K,
+                                         float* __restrict__ patch) {
+  const int tid = thread_index();
+  const int t = tid >> 5, lane = tid & 31;
+  const int kk = K * K;
+  if (t >= n * kk) return;
+  const int i = t / kk, q = t % kk, lo = (K - 1) / 2;
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * static_cast<float>(w - 1);
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * static_cast<float>(h - 1);
+  const int px = static_cast<int>(kx) - lo + q % K, py = static_cast<int>(ky) - lo + q / K;
+  if (px < 0 || px >= w || py < 0 || py >= h) return;
+
+  const R* parts[4] = {p0, p1, p2, p3};
+  const int c = a.c[0] + a.c[1] + a.c[2] + a.c[3];
+  const int X = px + a.left, Y = py + a.top;
+  Taps taps[4];
+  int p_off[5] = {0, 0, 0, 0, 0};
+  #pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    p_off[p + 1] = p_off[p] + a.c[p];
+    if (a.c[p] > 0) taps[p] = part_taps(a, p, X, Y);
+  }
+
+  float vals[4];
+  float my_norm = 0.0f;
+  int nv = 0;
+  for (int ch = lane; ch < c; ch += 32) {
+    int p = (ch >= p_off[2]) ? (ch >= p_off[3] ? 3 : 2) : (ch >= p_off[1] ? 1 : 0);
+    const float v = part_value_hwc(parts[p], a.c[p], ch - p_off[p], taps[p]);
+    vals[nv++] = v;
+    my_norm += v * v;
+  }
+  for (int s = 16; s > 0; s >>= 1) my_norm += __shfl_xor_sync(0xffffffffu, my_norm, s);
+  const float norm = fmaxf(sqrtf(my_norm), 1e-12f);
+
+  float* out = patch + static_cast<size_t>(t) * c;
+  nv = 0;
+  for (int ch = lane; ch < c; ch += 32) out[ch] = vals[nv++] / norm;
+}
+
+// Warp-parallel bilinear sample on HWC-transposed pyramid parts: 1 warp per (keypoint, m).
+// 100% coalesced reads from HWC parts + pure FP32 warp reduction + 100% coalesced writes!
+template <typename R>
+__global__ void k_sddh_sample_pyramid_hwc(const R* __restrict__ p0, const R* __restrict__ p1,
+                                          const R* __restrict__ p2, const R* __restrict__ p3, PyramidArgs a, int h,
+                                          int w, const float* __restrict__ xy_norm, const float* __restrict__ o1,
+                                          int n, int M, float* __restrict__ sampled) {
+  const int tid = thread_index();
+  const int t = tid >> 5, lane = tid & 31;
+  if (t >= n * M) return;
+  const int i = t / M, m = t % M;
+  const float wh[2] = {static_cast<float>(w - 1), static_cast<float>(h - 1)};
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * wh[0];
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1];
+  const float* off = o1 + static_cast<size_t>(i) * 2 * M;
+  float gx = 2.0f * (kx + off[m]) / wh[0] - 1.0f, gy = 2.0f * (ky + off[M + m]) / wh[1] - 1.0f;
+  gx = ((gx + 1.0f) / 2.0f) * wh[0], gy = ((gy + 1.0f) / 2.0f) * wh[1];
+  int bi[4];
+  float bw[4];
+  bilinear_setup(gx, gy, w, h, bi, bw);
+
+  const R* parts[4] = {p0, p1, p2, p3};
+  const int c = a.c[0] + a.c[1] + a.c[2] + a.c[3];
+  int p_off[5] = {0, 0, 0, 0, 0};
+  #pragma unroll
+  for (int p = 0; p < 4; ++p) p_off[p + 1] = p_off[p] + a.c[p];
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k = 0; k < 4; ++k) {
+    if (bw[k] == 0.0f) continue;
+    const int X = bi[k] % w + a.left, Y = bi[k] / w + a.top;
+    Taps taps[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p)
+      if (a.c[p] > 0) taps[p] = part_taps(a, p, X, Y);
+
+    float vals[4];
+    float my_norm = 0.0f;
+    int nv = 0;
+    for (int ch = lane; ch < c; ch += 32) {
+      int p = (ch >= p_off[2]) ? (ch >= p_off[3] ? 3 : 2) : (ch >= p_off[1] ? 1 : 0);
+      const float v = part_value_hwc(parts[p], a.c[p], ch - p_off[p], taps[p]);
+      vals[nv++] = v;
+      my_norm += v * v;
+    }
+    for (int s = 16; s > 0; s >>= 1) my_norm += __shfl_xor_sync(0xffffffffu, my_norm, s);
+    const float norm = fmaxf(sqrtf(my_norm), 1e-12f);
+    const float wk = bw[k];
+    nv = 0;
+    for (int ch = lane; ch < c; ch += 32) {
+      acc[nv] += wk * (vals[nv] / norm);
+      ++nv;
+    }
+  }
+  float* out = sampled + static_cast<size_t>(t) * c;
+  int nv = 0;
+  for (int ch = lane; ch < c; ch += 32) out[ch] = acc[nv++];
+}
+
+// Warp-parallel L2 row normalization (1 warp per keypoint, coalesced loads/stores).
+__global__ void k_normalize_rows_warp(float* __restrict__ desc, int n, int dim) {
+  const int tid = thread_index();
+  const int i = tid >> 5, lane = tid & 31;
   if (i >= n) return;
   float* d = desc + static_cast<size_t>(i) * dim;
-  float norm = 0;
-  for (int j = 0; j < dim; ++j) norm += d[j] * d[j];
-  norm = fmaxf(sqrtf(norm), 1e-12f);
-  for (int j = 0; j < dim; ++j) d[j] /= norm;
+  float sum = 0.0f;
+  for (int j = lane; j < dim; j += 32) {
+    float v = d[j];
+    sum += v * v;
+  }
+  for (int s = 16; s > 0; s >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, s);
+  const float norm = fmaxf(sqrtf(sum), 1e-12f);
+  for (int j = lane; j < dim; j += 32) d[j] /= norm;
+}
+
+// Warp-parallel normalized KxK patch on a pyramid: 1 warp (32 threads) per (keypoint, patch pixel).
+// Zero local memory spills, coalesced writes to patch[n][K*K][C].
+template <typename R>
+__global__ void k_sddh_patch_pyramid_warp(const R* __restrict__ p0, const R* __restrict__ p1,
+                                          const R* __restrict__ p2, const R* __restrict__ p3, PyramidArgs a, int h,
+                                          int w, const float* __restrict__ xy_norm, int n, int K,
+                                          float* __restrict__ patch) {
+  const int tid = thread_index();
+  const int t = tid >> 5, lane = tid & 31;
+  const int kk = K * K;
+  if (t >= n * kk) return;
+  const int i = t / kk, q = t % kk, lo = (K - 1) / 2;
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * static_cast<float>(w - 1);
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * static_cast<float>(h - 1);
+  const int px = static_cast<int>(kx) - lo + q % K, py = static_cast<int>(ky) - lo + q / K;
+  if (px < 0 || px >= w || py < 0 || py >= h) return;
+
+  const R* parts[4] = {p0, p1, p2, p3};
+  const int c = a.c[0] + a.c[1] + a.c[2] + a.c[3];
+  const int X = px + a.left, Y = py + a.top;
+  Taps taps[4];
+  int p_off[5] = {0, 0, 0, 0, 0};
+  #pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    p_off[p + 1] = p_off[p] + a.c[p];
+    if (a.c[p] > 0) taps[p] = part_taps(a, p, X, Y);
+  }
+
+  float vals[4];
+  double my_norm = 0.0;
+  int nv = 0;
+  for (int ch = lane; ch < c; ch += 32) {
+    int p = (ch >= p_off[2]) ? (ch >= p_off[3] ? 3 : 2) : (ch >= p_off[1] ? 1 : 0);
+    const float v = part_value(parts[p], a, p, ch - p_off[p], taps[p]);
+    vals[nv++] = v;
+    my_norm += static_cast<double>(v) * static_cast<double>(v);
+  }
+  for (int s = 16; s > 0; s >>= 1) my_norm += __shfl_xor_sync(0xffffffffu, my_norm, s);
+  const float norm = fmaxf(sqrtf(static_cast<float>(my_norm)), 1e-12f);
+
+  float* out = patch + static_cast<size_t>(t) * c;
+  nv = 0;
+  for (int ch = lane; ch < c; ch += 32) out[ch] = vals[nv++] / norm;
+}
+
+// Coalesced k_sddh_offset0_patch using tap-major weights w[tap * m2_pad + j] (stride m2_pad = 32).
+// One thread per (keypoint, output channel j); all 32 threads in a warp read contiguous weights & broadcast patch.
+__global__ void k_sddh_offset0_patch_t(const float* __restrict__ patch, int c, int h, int w,
+                                       const float* __restrict__ xy_norm, int n, int K,
+                                       const float* __restrict__ weight_t, const float* __restrict__ bias, int m2,
+                                       int m2_pad, float* __restrict__ o0) {
+  const int t = thread_index();
+  if (t >= n * m2) return;
+  const int i = t / m2, j = t % m2, lo = (K - 1) / 2;
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * static_cast<float>(w - 1);
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * static_cast<float>(h - 1);
+  const int ix = static_cast<int>(kx), iy = static_cast<int>(ky);
+  const float* in = patch + static_cast<size_t>(i) * K * K * c;
+  // Precompute valid flags for the K*K patch pixels (K=3 -> 9 bools).
+  bool valid[9];
+  for (int a = 0; a < K; ++a)
+    for (int b = 0; b < K; ++b) {
+      int py = iy - lo + a, px = ix - lo + b;
+      valid[a * K + b] = (px >= 0 && px < w && py >= 0 && py < h);
+    }
+  float acc = 0.0f;
+  for (int ch = 0; ch < c; ++ch) {
+    for (int q = 0; q < K * K; ++q) {
+      if (valid[q]) {
+        const size_t tap = static_cast<size_t>(ch) * K * K + q;
+        acc += weight_t[tap * m2_pad + j] * in[static_cast<size_t>(q) * c + ch];
+      }
+    }
+  }
+  o0[t] = selu(acc + bias[j]);
+}
+
+// Warp-parallel bilinear sample on a normalized pyramid: 1 warp (32 threads) per (keypoint, m).
+// Eliminates the 256-float per-thread local memory spill and uncoalesced stores!
+template <typename R>
+__global__ void k_sddh_sample_pyramid_warp(const R* __restrict__ p0, const R* __restrict__ p1,
+                                           const R* __restrict__ p2, const R* __restrict__ p3, PyramidArgs a, int h,
+                                           int w, const float* __restrict__ xy_norm, const float* __restrict__ o1,
+                                           int n, int M, float* __restrict__ sampled) {
+  const int tid = thread_index();
+  const int t = tid >> 5, lane = tid & 31;
+  if (t >= n * M) return;
+  const int i = t / M, m = t % M;
+  const float wh[2] = {static_cast<float>(w - 1), static_cast<float>(h - 1)};
+  const float kx = (xy_norm[2 * i] / 2.0f + 0.5f) * wh[0];
+  const float ky = (xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1];
+  const float* off = o1 + static_cast<size_t>(i) * 2 * M;
+  float gx = 2.0f * (kx + off[m]) / wh[0] - 1.0f, gy = 2.0f * (ky + off[M + m]) / wh[1] - 1.0f;
+  gx = ((gx + 1.0f) / 2.0f) * wh[0], gy = ((gy + 1.0f) / 2.0f) * wh[1];
+  int bi[4];
+  float bw[4];
+  bilinear_setup(gx, gy, w, h, bi, bw);
+
+  const R* parts[4] = {p0, p1, p2, p3};
+  const int c = a.c[0] + a.c[1] + a.c[2] + a.c[3];
+  int p_off[5] = {0, 0, 0, 0, 0};
+  #pragma unroll
+  for (int p = 0; p < 4; ++p) p_off[p + 1] = p_off[p] + a.c[p];
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k = 0; k < 4; ++k) {
+    if (bw[k] == 0.0f) continue;
+    const int X = bi[k] % w + a.left, Y = bi[k] / w + a.top;
+    Taps taps[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p)
+      if (a.c[p] > 0) taps[p] = part_taps(a, p, X, Y);
+
+    float vals[4];
+    double my_norm = 0.0;
+    int nv = 0;
+    for (int ch = lane; ch < c; ch += 32) {
+      int p = (ch >= p_off[2]) ? (ch >= p_off[3] ? 3 : 2) : (ch >= p_off[1] ? 1 : 0);
+      const float v = part_value(parts[p], a, p, ch - p_off[p], taps[p]);
+      vals[nv++] = v;
+      my_norm += static_cast<double>(v) * static_cast<double>(v);
+    }
+    for (int s = 16; s > 0; s >>= 1) my_norm += __shfl_xor_sync(0xffffffffu, my_norm, s);
+    const float norm = fmaxf(sqrtf(static_cast<float>(my_norm)), 1e-12f);
+    const float wk = bw[k];
+    nv = 0;
+    for (int ch = lane; ch < c; ch += 32) {
+      acc[nv] += wk * (vals[nv] / norm);
+      ++nv;
+    }
+  }
+  float* out = sampled + static_cast<size_t>(t) * c;
+  int nv = 0;
+  for (int ch = lane; ch < c; ch += 32) out[ch] = acc[nv++];
 }
 
 // Descriptor head on a pyramid: the feature map is the L2-normalized pyramid, cropped to w x h at
@@ -775,7 +1796,6 @@ __global__ void k_normalize(const R* x, int c, int hw, const float* ms, R* out) 
 }
 
 // Mirror padding by p on every side, without repeating the border pixel (PyTorch "reflect").
-__device__ __forceinline__ int mirror(int i, int n) { return i < 0 ? -i : (i >= n ? 2 * (n - 1) - i : i); }
 template <typename R>
 __global__ void k_pad_reflect(const R* src, int c, int h, int w, int p, R* dst) {
   const int oh = h + 2 * p, ow = w + 2 * p, ohw = oh * ow;
@@ -925,6 +1945,96 @@ __global__ void k_gray(const R* x, int c, int hw, float* g) {
   float sum = 0;
   for (int ch = 0; ch < c; ++ch) sum += ld(x[static_cast<size_t>(ch) * hw + i]);
   g[i] = sum * (1.0f / static_cast<float>(c));
+}
+
+// Coalesced block-parallel double reduction for gray_instance_norm (1 block of 256 threads per 1024 elements).
+template <typename V>
+__global__ void k_moments_block_blk(const V* __restrict__ v, int n, const double* __restrict__ stats, int total,
+                                    int mode, double* __restrict__ partial) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  const int base = b * 1024 + tid;
+  const double mean = mode ? stats[0] / static_cast<double>(total) : 0.0;
+  double sum = 0.0;
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int idx = base + k * 256;
+    if (idx < n) {
+      const double val = static_cast<double>(v[idx]);
+      const double d = val - mean;
+      sum += mode ? d * d : val;
+    }
+  }
+  __shared__ double s_sum[256];
+  s_sum[tid] = sum;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) s_sum[tid] += s_sum[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) partial[b] = s_sum[0];
+}
+
+// 2D shared-memory stride-2 3x3 convolution (for XFeat).
+// Block: 16 x 16 = 256 threads; output tile: 16 x 16 -> input halo tile: 33 x 33 (padded to 36).
+template <typename R, int T>
+__global__ void k_conv3x3_s2_smem(const R* __restrict__ x, const R* __restrict__ weight, const R* __restrict__ bias,
+                                  int cin, int cout, int h, int w, int oh, int ow, int act, R* __restrict__ out) {
+  constexpr int kTile = 16, kInTile = 2 * kTile + 1, kSmemW = 36, kIcTile = 4;
+  __shared__ float s_in[kIcTile][kInTile][kSmemW];
+  __shared__ float s_w[kIcTile][9][T];
+
+  const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 16 + tx;
+  const int ob = blockIdx.z, oc0 = ob * T;
+  const int blocks_oc = (cout + T - 1) / T;
+  const int bx0 = blockIdx.x * kTile, by0 = blockIdx.y * kTile;
+  const int xo = bx0 + tx, y = by0 + ty;
+  const size_t in_hw = static_cast<size_t>(h) * w, out_hw = static_cast<size_t>(oh) * ow;
+
+  float acc[T];
+  #pragma unroll
+  for (int t = 0; t < T; ++t) acc[t] = (bias && oc0 + t < cout) ? ld(bias[oc0 + t]) : 0.0f;
+
+  for (int ic0 = 0; ic0 < cin; ic0 += kIcTile) {
+    const int ic_cnt = min(kIcTile, cin - ic0);
+    const int total_in = ic_cnt * kInTile * kInTile;
+    for (int idx = tid; idx < total_in; idx += 256) {
+      const int rem = idx % (kInTile * kInTile);
+      const int ic = idx / (kInTile * kInTile);
+      const int ly = rem / kInTile, lx = rem % kInTile;
+      const int sy = 2 * by0 + ly - 1, sx = 2 * bx0 + lx - 1;
+      float val = 0.0f;
+      if (sy >= 0 && sy < h && sx >= 0 && sx < w)
+        val = ld(x[static_cast<size_t>(ic0 + ic) * in_hw + static_cast<size_t>(sy) * w + sx]);
+      s_in[ic][ly][lx] = val;
+    }
+    const int total_w = ic_cnt * 9 * T;
+    for (int idx = tid; idx < total_w; idx += 256) {
+      const int t = idx % T, tmp = idx / T, tap = tmp % 9, ic = tmp / 9;
+      s_w[ic][tap][t] = ld(weight[(static_cast<size_t>((ic0 + ic) * 9 + tap) * blocks_oc + ob) * T + t]);
+    }
+    __syncthreads();
+
+    for (int ic = 0; ic < ic_cnt; ++ic) {
+      #pragma unroll
+      for (int ky = 0; ky < 3; ++ky) {
+        #pragma unroll
+        for (int kx = 0; kx < 3; ++kx) {
+          const float v = s_in[ic][2 * ty + ky][2 * tx + kx];
+          const float* wp = s_w[ic][ky * 3 + kx];
+          #pragma unroll
+          for (int t = 0; t < T; ++t) acc[t] = mac<R>(acc[t], wp[t], v);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (y < oh && xo < ow) {
+    const size_t pix = static_cast<size_t>(y) * ow + xo;
+    #pragma unroll
+    for (int t = 0; t < T; ++t)
+      if (oc0 + t < cout) st(out + static_cast<size_t>(oc0 + t) * out_hw + pix, activate(acc[t], act));
+  }
 }
 
 // Instance-norm statistics in double, as the CPU backend: one thread per block of kScanBlock values sums
@@ -1157,6 +2267,25 @@ struct Identity {
   using type = T;
 };
 
+// Launches `kernel` with explicit 2D/3D grid and block dimensions.
+template <typename... Args>
+void launch_grid(void (*kernel)(Args...), dim3 grid, dim3 block, typename Identity<Args>::type... args) {
+  if (grid.x == 0 || grid.y == 0 || grid.z == 0) return;
+  std::chrono::steady_clock::time_point t0;
+  if (g_profile.on) {
+    cudaDeviceSynchronize();
+    t0 = std::chrono::steady_clock::now();
+  }
+  kernel<<<grid, block>>>(args...);
+  check(cudaGetLastError(), "kernel launch");
+  if (g_profile.on) {
+    cudaDeviceSynchronize();
+    auto& st = g_profile.stats[g_profile.label];
+    st.first += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++st.second;
+  }
+}
+
 // Launches `kernel` with at least n threads. The kernel's parameter types fix the argument types.
 template <typename... Args>
 void launch(void (*kernel)(Args...), long long n, typename Identity<Args>::type... args) {
@@ -1254,45 +2383,43 @@ class Selection {
   Selection(const PoolPtr& pool, const float* v, int n)
       : pool_(pool), v_(v), n_(n), blocks_((n + kScanBlock - 1) / kScanBlock), offsets_(pool, static_cast<size_t>(blocks_) + 1) {}
 
+  // Per-block offsets of {v `mode` th} (total at [blocks]), without a host round trip.
+  void scan(int mode, float th) {
+    launch_grid(k_select_count_blk, dim3(blocks_), dim3(kScanBlock), v_, n_, mode, th, offsets_.get());
+    launch_grid(k_select_scan_blk, dim3(1), dim3(256), offsets_.get(), blocks_);
+  }
   // Number of {v `mode` th}; leaves the per-block offsets for write().
   int count(int mode, float th) {
-    launch(k_select_count, blocks_, v_, n_, mode, th, offsets_.get());
-    launch(k_select_scan, 1, offsets_.get(), blocks_);
+    scan(mode, th);
     unsigned total = 0;
     JKP_CUDA_CHECK(cudaMemcpy(&total, offsets_.get() + blocks_, sizeof(total), cudaMemcpyDeviceToHost));
     return static_cast<int>(total);
   }
-  // Writes the first `limit` of that set in raster order; must follow the matching count().
+  // Writes the first `limit` of that set in raster order; must follow the matching scan() or count().
   void write(int mode, float th, int limit, int* dst) {
-    launch(k_select_write, blocks_, v_, n_, mode, th, offsets_.get(), static_cast<unsigned>(limit), dst);
+    launch_grid(k_select_write_blk, dim3(blocks_), dim3(kScanBlock), v_, n_, mode, th, offsets_.get(),
+                static_cast<unsigned>(limit), dst);
   }
-  // Indices of the `best` (<= n) highest values, best first, ties in raster order.
+  // Indices of the `best` (<= n) highest values, best first, ties in raster order (zero host round trips).
   void top(int best, int* dst) {
-    // Radix select for the value of the `best`-th highest, 16 bits of the float bits per pass (each pass
-    // is a round trip to the host).
     const int bins = 65536;
-    Buffer<unsigned> hist_dev(pool_, bins);
-    std::vector<unsigned> hist(bins);
-    unsigned prefix = 0, mask = 0;
-    int remaining = best;  // how many are still needed from the values matching the prefix
+    Buffer<unsigned> hist_dev(pool_, bins), state(pool_, 4);
+    launch_grid(k_radix_init, dim3(1), dim3(1), state.get(), static_cast<unsigned>(best));
+    const int hblocks = (n_ + 1023) / 1024;
     for (int shift = 16; shift >= 0; shift -= 16) {
       JKP_CUDA_CHECK(cudaMemset(hist_dev.get(), 0, bins * sizeof(unsigned)));
-      launch(k_histogram, n_, v_, n_, mask, prefix, shift, hist_dev.get());
-      hist_dev.download(hist.data(), bins);
-      int bin = bins - 1;
-      for (; bin > 0 && static_cast<long long>(hist[bin]) < remaining; --bin) remaining -= static_cast<int>(hist[bin]);
-      prefix |= static_cast<unsigned>(bin) << shift;
-      mask |= 65535u << shift;
+      launch_grid(k_histogram_dev, dim3(hblocks), dim3(256), v_, n_, shift, state.get(), hist_dev.get());
+      launch_grid(k_radix_step, dim3(1), dim3(256), hist_dev.get(), state.get(), shift, static_cast<unsigned>(best));
     }
-    float kth;
-    std::memcpy(&kth, &prefix, sizeof(kth));
-    // Everything above that value, then the first `remaining` equal to it in raster order.
-    const int above = best - remaining;
     Buffer<int> unsorted(pool_, best);
-    if (count(kGreater, kth) != above) throw std::runtime_error("cuda: top-k selection is inconsistent");
-    write(kGreater, kth, above, unsorted.get());
-    count(kEqual, kth);
-    write(kEqual, kth, remaining, unsorted.get() + above);
+    launch_grid(k_select_count_blk_dev, dim3(blocks_), dim3(kScanBlock), v_, n_, kGreater, state.get(), offsets_.get());
+    launch_grid(k_select_scan_blk, dim3(1), dim3(256), offsets_.get(), blocks_);
+    launch_grid(k_select_write_blk_dev, dim3(blocks_), dim3(kScanBlock), v_, n_, kGreater, offsets_.get(), state.get(),
+                unsorted.get());
+    launch_grid(k_select_count_blk_dev, dim3(blocks_), dim3(kScanBlock), v_, n_, kEqual, state.get(), offsets_.get());
+    launch_grid(k_select_scan_blk, dim3(1), dim3(256), offsets_.get(), blocks_);
+    launch_grid(k_select_write_blk_dev, dim3(blocks_), dim3(kScanBlock), v_, n_, kEqual, offsets_.get(), state.get(),
+                unsorted.get());
     g_profile.tag("rank sort");
     launch(k_rank_sort, best, v_, unsorted.get(), best, dst);
   }
@@ -1411,6 +2538,7 @@ class CudaOps : public Ops {
       throw std::runtime_error("cuda: device " + std::to_string(device) + " not found (" + std::to_string(devices) +
                                " available)");
     JKP_CUDA_CHECK(cudaSetDevice(device));
+    JKP_CUDA_CHECK(cudaDeviceGetAttribute(&cc_major_, cudaDevAttrComputeCapabilityMajor, device));
     pool_ = std::make_shared<Pool>(device);
   }
   ~CudaOps() override {
@@ -1457,16 +2585,30 @@ class CudaOps : public Ops {
   }
 
   TensorPtr conv2d(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
+    return conv2d_impl<false>(xp, weight, bias, act);
+  }
+
+  TensorPtr conv2d_reflect(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
+    const int p = weight.shape[2] / 2;
+    if (p >= xp->h || p >= xp->w) throw std::runtime_error("conv2d_reflect: padding does not fit the tensor");
+    if (weight.shape[2] == 3) return conv2d_impl<true>(xp, weight, bias, act);
+    return Ops::conv2d_reflect(xp, weight, bias, act);
+  }
+
+  template <bool Reflect>
+  TensorPtr conv2d_impl(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) {
     use();
     const CudaTensor& x = dev(xp);
     const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2];
     if (cin != x.c || weight.shape[3] != k || k % 2 == 0) throw std::runtime_error("conv2d: shape mismatch");
     const R* b = bias ? param(*bias) : nullptr;
     const int hw = x.h * x.w, a = act_id(act);
-    g_profile.tag("conv%dx%d %3d->%-3d %4dx%-4d%s", k, k, cin, cout, x.w, x.h, x.pyramid && k == 1 ? " pyramid" : "");
+    g_profile.tag("conv%dx%d%s %3d->%-3d %4dx%-4d%s", k, k, Reflect ? "_r" : "", cin, cout, x.w, x.h,
+                  x.pyramid && k == 1 ? " pyramid" : "");
     // FP16: the sigmoid layer produces the score map, which stays float (see the top of the file), and so do
     // XFeat's 65 keypoint logits (a 1x1 convolution without activation), so that its heatmap does not tie.
-    if (kHalf && ((act == Act::Sigmoid && cout <= 4 && (k == 1 || k == 3)) || (act == Act::None && cout == 65 && k == 1))) {
+    if (!Reflect && kHalf &&
+        ((act == Act::Sigmoid && cout <= 4 && (k == 1 || k == 3)) || (act == Act::None && cout == 65 && k == 1))) {
       CudaPtr out = std::make_shared<CudaTensor>(pool_, cout, x.h, x.w, false);
       const R* w = param_tiled(weight, 4);
       const long long threads = static_cast<long long>((cout + 3) / 4) * hw;
@@ -1478,23 +2620,79 @@ class CudaOps : public Ops {
     R* o = out->template out<R>();
     const int t = tile(cout);
     const long long threads = static_cast<long long>((cout + t - 1) / t) * hw;
-    if (k == 1 && x.pyramid && !x.pyramid->normalized) {
+    if (!Reflect && k == 1 && x.pyramid && !x.pyramid->normalized) {
       const PyramidArgs args = x.pyramid_args();
       const R* w = param_tiled(weight, t);
       const R *p0 = part(x, 0), *p1 = part(x, 1), *p2 = part(x, 2), *p3 = part(x, 3);
-      if (t == 4) launch(k_conv1x1_pyramid<R, R, 4>, threads, p0, p1, p2, p3, args, w, b, cout, a, o);
-      else if (t == 8) launch(k_conv1x1_pyramid<R, R, 8>, threads, p0, p1, p2, p3, args, w, b, cout, a, o);
-      else launch(k_conv1x1_pyramid<R, R, 16>, threads, p0, p1, p2, p3, args, w, b, cout, a, o);
-    } else if (k == 1 || k == 3 || k == 5) {  // 5: RaCo's ranker output
+      if (x.c <= kMaxPyramidC && x.w >= 32) {
+        dim3 grid((x.w + 63) / 64, (x.h + 7) / 8, (cout + t - 1) / t);
+        dim3 blk(32, 8);
+        if (t == 4) launch_grid(k_conv1x1_pyramid_smem<R, R, 4>, grid, blk, p0, p1, p2, p3, args, w, b, cout, a, o);
+        else if (t == 8) launch_grid(k_conv1x1_pyramid_smem<R, R, 8>, grid, blk, p0, p1, p2, p3, args, w, b, cout, a, o);
+        else launch_grid(k_conv1x1_pyramid_smem<R, R, 16>, grid, blk, p0, p1, p2, p3, args, w, b, cout, a, o);
+      } else {
+        if (t == 4) launch(k_conv1x1_pyramid<R, R, 4>, threads, p0, p1, p2, p3, args, w, b, cout, a, o);
+        else if (t == 8) launch(k_conv1x1_pyramid<R, R, 8>, threads, p0, p1, p2, p3, args, w, b, cout, a, o);
+        else launch(k_conv1x1_pyramid<R, R, 16>, threads, p0, p1, p2, p3, args, w, b, cout, a, o);
+      }
+    } else if (k == 3) {
+      const R* in = x.as<R>();
+      g_profile.tag("conv3x3%s %3d->%-3d %4dx%-4d", Reflect ? "_r" : "", cin, cout, x.w, x.h);
+      if constexpr (kHalf) {
+        if (cc_major_ >= 7 && cout >= 16 && cin >= 16 && hw >= 256) {
+          const __half* w16 = param_tiled(weight, 16);
+          if (cout >= 32) {
+            dim3 grid((x.w + 31) / 32, (x.h + 3) / 4, (cout + 31) / 32);
+            launch_grid(k_conv3x3_wmma<32, Reflect>, grid, dim3(128), in, w16, b, cin, cout, x.h, x.w, a, o);
+          } else {
+            dim3 grid((x.w + 31) / 32, (x.h + 3) / 4, (cout + 15) / 16);
+            launch_grid(k_conv3x3_wmma<16, Reflect>, grid, dim3(128), in, w16, b, cin, cout, x.h, x.w, a, o);
+          }
+          return out;
+        }
+      }
+      const R* w = param_tiled(weight, t);
+      if (Reflect || (x.w >= 48 && x.h >= 8)) {
+        dim3 grid((x.w + 63) / 64, (x.h + 7) / 8, (cout + t - 1) / t);
+        dim3 blk(32, 4);
+        if (t == 4) launch_grid(k_conv3x3_smem<R, R, 4, Reflect>, grid, blk, in, w, b, cin, cout, x.h, x.w, a, o);
+        else if (t == 8) launch_grid(k_conv3x3_smem<R, R, 8, Reflect>, grid, blk, in, w, b, cin, cout, x.h, x.w, a, o);
+        else launch_grid(k_conv3x3_smem<R, R, 16, Reflect>, grid, blk, in, w, b, cin, cout, x.h, x.w, a, o);
+      } else {
+        if (t == 4) launch(k_conv2d_tile<R, R, 4, 3>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
+        else if (t == 8) launch(k_conv2d_tile<R, R, 8, 3>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
+        else launch(k_conv2d_tile<R, R, 16, 3>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
+      }
+    } else if (k == 1) {
+      const R* in = x.as<R>();
+      if constexpr (kHalf) {
+        if (cc_major_ >= 7 && cout >= 16 && cin >= 16 && hw >= 512) {
+          const __half* w16 = param_tiled(weight, 16);
+          if (cout >= 32) {
+            dim3 grid((hw + 63) / 64, (cout + 31) / 32);
+            launch_grid(k_conv1x1_wmma<32>, grid, dim3(128), in, w16, b, cin, cout, hw, a, o);
+          } else {
+            dim3 grid((hw + 63) / 64, (cout + 15) / 16);
+            launch_grid(k_conv1x1_wmma<16>, grid, dim3(128), in, w16, b, cin, cout, hw, a, o);
+          }
+          return out;
+        }
+      }
+      const R* w = param_tiled(weight, t);
+      if (hw >= 512) {
+        dim3 grid((hw + 511) / 512, (cout + t - 1) / t);
+        if (t == 4) launch_grid(k_conv1x1_smem<R, R, 4>, grid, dim3(256), in, w, b, cin, cout, hw, a, o);
+        else if (t == 8) launch_grid(k_conv1x1_smem<R, R, 8>, grid, dim3(256), in, w, b, cin, cout, hw, a, o);
+        else launch_grid(k_conv1x1_smem<R, R, 16>, grid, dim3(256), in, w, b, cin, cout, hw, a, o);
+      } else {
+        if (t == 4) launch(k_conv2d_tile<R, R, 4, 1>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
+        else if (t == 8) launch(k_conv2d_tile<R, R, 8, 1>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
+        else launch(k_conv2d_tile<R, R, 16, 1>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
+      }
+    } else if (k == 5) {  // 5: RaCo's ranker output
       const R* w = param_tiled(weight, t);
       const R* in = x.as<R>();
-      if (k == 1 && t == 4) launch(k_conv2d_tile<R, R, 4, 1>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
-      else if (k == 1 && t == 8) launch(k_conv2d_tile<R, R, 8, 1>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
-      else if (k == 1) launch(k_conv2d_tile<R, R, 16, 1>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
-      else if (k == 3 && t == 4) launch(k_conv2d_tile<R, R, 4, 3>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
-      else if (k == 3 && t == 8) launch(k_conv2d_tile<R, R, 8, 3>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
-      else if (k == 3) launch(k_conv2d_tile<R, R, 16, 3>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
-      else if (t == 4) launch(k_conv2d_tile<R, R, 4, 5>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
+      if (t == 4) launch(k_conv2d_tile<R, R, 4, 5>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
       else if (t == 8) launch(k_conv2d_tile<R, R, 8, 5>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
       else launch(k_conv2d_tile<R, R, 16, 5>, threads, in, w, b, cin, cout, x.h, x.w, a, o);
     } else {
@@ -1516,14 +2714,35 @@ class CudaOps : public Ops {
     g_profile.tag("deform sample %3d %4dx%-4d", cin, w, h);
     launch(k_deform_sample<R>, 9LL * hw, x.as<R>(), dev(offset).as<R>(), cin, h, w, max_offset, col.get());
     CudaPtr out = make(cout, h, w);
-    const int t = tile(cout);
-    const long long threads = static_cast<long long>((cout + t - 1) / t) * hw;
-    const R *wt = param_tiled(weight, t), *b = param(bias);
+    const R* b = param(bias);
     R* o = out->template out<R>();
     g_profile.tag("deform sum %3d->%-3d %4dx%-4d", cin, cout, w, h);
-    if (t == 4) launch(k_deform_sum_tile<R, 4>, threads, col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
-    else if (t == 8) launch(k_deform_sum_tile<R, 8>, threads, col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
-    else launch(k_deform_sum_tile<R, 16>, threads, col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
+    if constexpr (kHalf) {
+      if (cc_major_ >= 7 && cout >= 16 && hw >= 256) {
+        const __half* w16 = param_tiled(weight, 16);
+        if (cout >= 32) {
+          dim3 grid((hw + 63) / 64, (cout + 31) / 32);
+          launch_grid(k_conv1x1_wmma<32>, grid, dim3(128), col.get(), w16, b, cin * 9, cout, hw, act_id(act), o);
+        } else {
+          dim3 grid((hw + 63) / 64, (cout + 15) / 16);
+          launch_grid(k_conv1x1_wmma<16>, grid, dim3(128), col.get(), w16, b, cin * 9, cout, hw, act_id(act), o);
+        }
+        return out;
+      }
+    }
+    const int t = tile(cout);
+    const R* wt = param_tiled(weight, t);
+    if (hw >= 512) {
+      dim3 grid((hw + 511) / 512, (cout + t - 1) / t);
+      if (t == 4) launch_grid(k_conv1x1_smem<R, R, 4>, grid, dim3(256), col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
+      else if (t == 8) launch_grid(k_conv1x1_smem<R, R, 8>, grid, dim3(256), col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
+      else launch_grid(k_conv1x1_smem<R, R, 16>, grid, dim3(256), col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
+    } else {
+      const long long threads = static_cast<long long>((cout + t - 1) / t) * hw;
+      if (t == 4) launch(k_deform_sum_tile<R, 4>, threads, col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
+      else if (t == 8) launch(k_deform_sum_tile<R, 8>, threads, col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
+      else launch(k_deform_sum_tile<R, 16>, threads, col.get(), wt, b, cin * 9, cout, hw, act_id(act), o);
+    }
     return out;
   }
 
@@ -1624,10 +2843,11 @@ class CudaOps : public Ops {
     Buffer<float> nms(pool_, n);
     g_profile.tag("detect nms %dx%d", w, h);
     {
-      Buffer<float> tmp(pool_, n), mask(pool_, n), pooled_mask(pool_, n), supp(pool_, n), pooled_supp(pool_, n);
+      Buffer<float> mask(pool_, n), pooled_mask(pool_, n), supp(pool_, n), pooled_supp(pool_, n);
+      dim3 mgrid((w + 31) / 32, (h + 7) / 8);
+      dim3 mblk(32, 8);
       auto max_filter = [&](const float* src, float* dst) {
-        launch(k_max_filter, n, src, w, h, kRadius, 0, tmp.get());
-        launch(k_max_filter, n, tmp.get(), w, h, kRadius, 1, dst);
+        launch_grid(k_max_filter_2d, mgrid, mblk, src, w, h, kRadius, dst);
       };
       max_filter(s, pooled_supp.get());
       launch(k_nms_init, n, s, pooled_supp.get(), n, mask.get());
@@ -1730,9 +2950,14 @@ class CudaOps : public Ops {
     // Non-maximum suppression: keep pixels equal to the maximum of their window.
     g_profile.tag("detect_raco nms %dx%d", w, h);
     {
-      Buffer<float> tmp(pool_, n), pooled(pool_, n);
-      launch(k_max_filter, n, prob.get(), w, h, r, 0, tmp.get());
-      launch(k_max_filter, n, tmp.get(), w, h, r, 1, pooled.get());
+      Buffer<float> pooled(pool_, n);
+      if (r <= 4) {
+        launch_grid(k_max_filter_2d, dim3((w + 31) / 32, (h + 7) / 8), dim3(32, 8), prob.get(), w, h, r, pooled.get());
+      } else {
+        Buffer<float> tmp(pool_, n);
+        launch(k_max_filter, n, prob.get(), w, h, r, 0, tmp.get());
+        launch(k_max_filter, n, tmp.get(), w, h, r, 1, pooled.get());
+      }
       launch(k_raco_nms, n, prob.get(), pooled.get(), n, nms.get());
     }
 
@@ -1785,13 +3010,13 @@ class CudaOps : public Ops {
     Buffer<double> stats(pool_, 2);
     launch(k_gray<R>, n, x.as<R>(), x.c, n, g.get());
     for (int mode = 0; mode < 2; ++mode) {
-      int blocks = (n + kScanBlock - 1) / kScanBlock;
+      int blocks = (n + 1023) / 1024;
       Buffer<double> partial(pool_, std::max(blocks, 1)), partial2(pool_, std::max(blocks, 1));
-      launch(k_moments_block<float>, blocks, g.get(), n, stats.get(), n, mode, partial.get());
+      launch_grid(k_moments_block_blk<float>, dim3(blocks), dim3(256), g.get(), n, stats.get(), n, mode, partial.get());
       double *cur = partial.get(), *next = partial2.get();
-      while (blocks > kScanBlock) {
-        const int up = (blocks + kScanBlock - 1) / kScanBlock;
-        launch(k_moments_block<double>, up, cur, blocks, stats.get(), n, 0, next);
+      while (blocks > 256) {
+        const int up = (blocks + 1023) / 1024;
+        launch_grid(k_moments_block_blk<double>, dim3(up), dim3(256), cur, blocks, stats.get(), n, 0, next);
         std::swap(cur, next);
         blocks = up;
       }
@@ -1811,11 +3036,19 @@ class CudaOps : public Ops {
     g_profile.tag("conv3x3/2 %3d->%-3d %4dx%-4d", cin, cout, x.w, x.h);
     const R* b = bias ? param(*bias) : nullptr;
     const R* w = param_tiled(weight, t);
-    const long long threads = static_cast<long long>((cout + t - 1) / t) * oh * ow;
     R* o = out->template out<R>();
-    if (t == 4) launch(k_conv2d_s2_tile<R, 4, 3>, threads, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
-    else if (t == 8) launch(k_conv2d_s2_tile<R, 8, 3>, threads, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
-    else launch(k_conv2d_s2_tile<R, 16, 3>, threads, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
+    if (oh >= 8 && ow >= 8) {
+      dim3 grid((ow + 15) / 16, (oh + 15) / 16, (cout + t - 1) / t);
+      dim3 blk(16, 16);
+      if (t == 4) launch_grid(k_conv3x3_s2_smem<R, 4>, grid, blk, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
+      else if (t == 8) launch_grid(k_conv3x3_s2_smem<R, 8>, grid, blk, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
+      else launch_grid(k_conv3x3_s2_smem<R, 16>, grid, blk, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
+    } else {
+      const long long threads = static_cast<long long>((cout + t - 1) / t) * oh * ow;
+      if (t == 4) launch(k_conv2d_s2_tile<R, 4, 3>, threads, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
+      else if (t == 8) launch(k_conv2d_s2_tile<R, 8, 3>, threads, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
+      else launch(k_conv2d_s2_tile<R, 16, 3>, threads, x.as<R>(), w, b, cin, cout, x.h, x.w, oh, ow, a, o);
+    }
     return out;
   }
 
@@ -1847,9 +3080,15 @@ class CudaOps : public Ops {
     launch(k_xfeat_heat, h8 * w8, logits, h8, w8, heat.get());
     g_profile.tag("detect_xfeat nms %dx%d", W, H);
     {
-      Buffer<float> tmp(pool_, n), pooled(pool_, n);
-      launch(k_max_filter, n, heat.get(), W, H, params.window / 2, 0, tmp.get());
-      launch(k_max_filter, n, tmp.get(), W, H, params.window / 2, 1, pooled.get());
+      Buffer<float> pooled(pool_, n);
+      const int r = params.window / 2;
+      if (r <= 4) {
+        launch_grid(k_max_filter_2d, dim3((W + 31) / 32, (H + 7) / 8), dim3(32, 8), heat.get(), W, H, r, pooled.get());
+      } else {
+        Buffer<float> tmp(pool_, n);
+        launch(k_max_filter, n, heat.get(), W, H, r, 0, tmp.get());
+        launch(k_max_filter, n, tmp.get(), W, H, r, 1, pooled.get());
+      }
       launch(k_xfeat_score, n, heat.get(), pooled.get(), reliability, H, W, params.threshold, score.get());
     }
     g_profile.tag("detect_xfeat select");
@@ -1863,7 +3102,7 @@ class CudaOps : public Ops {
     Buffer<float> desc(pool_, nk * dim), s(pool_, nk);
     launch(k_xfeat_describe<R>, static_cast<long long>(kept) * dim, f.as<R>(), dim, h8, w8, score.get(), idx.get(), kept,
            desc.get(), s.get(), pix.get());
-    launch(k_normalize_rows, kept, desc.get(), kept, dim);
+    launch(k_normalize_rows_warp, static_cast<long long>(kept) * 32, desc.get(), kept, dim);
     out->pix.resize(2 * nk);
     out->score.resize(nk);
     out->desc.resize(nk * dim);
@@ -1882,13 +3121,29 @@ class CudaOps : public Ops {
       throw std::runtime_error("describe: shape mismatch");
     const float max_offset = static_cast<float>(std::max(h, w)) / 4.0f;
     desc->assign(static_cast<size_t>(total) * dim, 0.0f);
-    // On a normalized pyramid the head normalizes only the pixels it reads.
+    if (total == 0) return;
+    // On a normalized pyramid the head transposes the small parts to HWC once so every warp read is coalesced.
     const bool lazy = f.pyramid && f.pyramid->normalized && c <= kMaxPyramidC;
     const PyramidArgs args = lazy ? f.pyramid_args() : PyramidArgs();
-    const R *p0 = lazy ? part(f, 0) : nullptr, *p1 = lazy ? part(f, 1) : nullptr, *p2 = lazy ? part(f, 2) : nullptr,
-            *p3 = lazy ? part(f, 3) : nullptr;
+    std::vector<std::unique_ptr<Buffer<R>>> hwc_bufs;
+    const R* hwc_parts[4] = {nullptr, nullptr, nullptr, nullptr};
+    if (lazy) {
+      g_profile.tag("describe hwc transpose");
+      const auto& parts = f.pyramid->parts;
+      for (size_t pi = 0; pi < parts.size(); ++pi) {
+        const CudaTensor& pt = *parts[pi];
+        hwc_bufs.push_back(std::make_unique<Buffer<R>>(pool_, static_cast<size_t>(pt.size())));
+        const int phw = pt.h * pt.w;
+        launch_grid(k_chw_to_hwc<R>, dim3((phw + 31) / 32, (pt.c + 31) / 32), dim3(32, 8), pt.template as<R>(), pt.c,
+                    phw, hwc_bufs.back()->get());
+        hwc_parts[pi] = hwc_bufs.back()->get();
+      }
+      for (size_t pi = parts.size(); pi < 4; ++pi) hwc_parts[pi] = hwc_parts[0];
+    }
     const R* stored = lazy ? nullptr : f.as<R>();
-    const float *off0_w = param_f32(*p.offset0_w), *off0_b = param_f32(*p.offset0_b), *off1_w = param_f32(*p.offset1_w),
+    const int m2 = 2 * M, m2_pad = ((m2 + 31) / 32) * 32;
+    const float *off0_w = param_f32(*p.offset0_w), *off0_wt = param_tiled_f32(*p.offset0_w, m2_pad),
+                *off0_b = param_f32(*p.offset0_b), *off1_w = param_f32(*p.offset1_w),
                 *off1_b = param_f32(*p.offset1_b), *sf_w = param_tiled_f32(*p.sf_w, 1), *agg_w = param_f32(*p.agg_w);
 
     // In chunks, so the per-keypoint work buffers (M*C floats each) stay small for any keypoint count.
@@ -1896,33 +3151,50 @@ class CudaOps : public Ops {
     for (int begin = 0; begin < total; begin += chunk) {
       const int n = std::min(chunk, total - begin);
       const size_t samples = static_cast<size_t>(n) * M * c;
-      Buffer<float> xy(pool_, 2 * static_cast<size_t>(n)), o0(pool_, static_cast<size_t>(n) * 2 * M),
-          o1(pool_, static_cast<size_t>(n) * 2 * M), sampled(pool_, samples), feat(pool_, samples),
+      Buffer<float> xy(pool_, 2 * static_cast<size_t>(n)), o0(pool_, static_cast<size_t>(n) * m2),
+          o1(pool_, static_cast<size_t>(n) * m2), sampled(pool_, samples), feat(pool_, samples),
           d(pool_, static_cast<size_t>(n) * dim);
       xy.upload(kpts.xy_norm.data() + 2 * static_cast<size_t>(begin), xy.size());
+      const bool hwc32 = lazy && args.c[0] == 32 && args.c[1] == 32 && args.c[2] == 32 && args.c[3] == 32;
       g_profile.tag("describe offsets");
       if (lazy) {
         Buffer<float> patch(pool_, static_cast<size_t>(n) * K * K * c);
         g_profile.tag("describe patch");
-        launch(k_sddh_patch_pyramid<R>, n * K * K, p0, p1, p2, p3, args, h, w, xy.get(), n, K, patch.get());
+        if (hwc32)
+          launch(k_sddh_patch_pyramid_hwc32<R>, static_cast<long long>(n) * K * K * 32, hwc_parts[0], hwc_parts[1],
+                 hwc_parts[2], hwc_parts[3], args, h, w, xy.get(), n, K, patch.get());
+        else
+          launch(k_sddh_patch_pyramid_hwc<R>, static_cast<long long>(n) * K * K * 32, hwc_parts[0], hwc_parts[1],
+                 hwc_parts[2], hwc_parts[3], args, h, w, xy.get(), n, K, patch.get());
         g_profile.tag("describe offsets");
-        launch(k_sddh_offset0_patch, n * 2 * M, patch.get(), c, h, w, xy.get(), n, K, off0_w, off0_b, 2 * M, o0.get());
+        if (K <= 3)
+          launch(k_sddh_offset0_patch_t, static_cast<long long>(n) * m2, patch.get(), c, h, w, xy.get(), n, K, off0_wt,
+                 off0_b, m2, m2_pad, o0.get());
+        else
+          launch(k_sddh_offset0_patch, static_cast<long long>(n) * m2, patch.get(), c, h, w, xy.get(), n, K, off0_w,
+                 off0_b, m2, o0.get());
       } else {
-        launch(k_sddh_offset0<R>, n * 2 * M, stored, c, h, w, xy.get(), n, K, off0_w, off0_b, 2 * M, o0.get());
+        launch(k_sddh_offset0<R>, static_cast<long long>(n) * m2, stored, c, h, w, xy.get(), n, K, off0_w, off0_b, m2,
+               o0.get());
       }
-      launch(k_sddh_offset1, n * 2 * M, o0.get(), n, 2 * M, off1_w, off1_b, max_offset, o1.get());
+      launch(k_sddh_offset1, static_cast<long long>(n) * m2, o0.get(), n, m2, off1_w, off1_b, max_offset, o1.get());
       g_profile.tag("describe sample");
-      if (lazy)
-        launch(k_sddh_sample_pyramid<R>, n * M, p0, p1, p2, p3, args, h, w, xy.get(), o1.get(), n, M, sampled.get());
+      if (hwc32)
+        launch(k_sddh_sample_pyramid_hwc32<R>, static_cast<long long>(n) * M * 32, hwc_parts[0], hwc_parts[1],
+               hwc_parts[2], hwc_parts[3], args, h, w, xy.get(), o1.get(), n, M, sampled.get());
+      else if (lazy)
+        launch(k_sddh_sample_pyramid_hwc<R>, static_cast<long long>(n) * M * 32, hwc_parts[0], hwc_parts[1],
+               hwc_parts[2], hwc_parts[3], args, h, w, xy.get(), o1.get(), n, M, sampled.get());
       else
-        launch(k_sddh_sample<R>, n * M, stored, c, h, w, xy.get(), o1.get(), n, M, sampled.get());
+        launch(k_sddh_sample<R>, static_cast<long long>(n) * M, stored, c, h, w, xy.get(), o1.get(), n, M, sampled.get());
       g_profile.tag("describe sf");
-      // One output per thread for these two: on CUDA more, smaller threads beat tiling here (measured).
-      launch(k_sddh_sf_tile<R, 1>, static_cast<long long>(n) * M * c, sampled.get(), count(samples), c, sf_w, feat.get());
+      launch_grid(k_sddh_gemm<R, true>, dim3((c + 31) / 32, (n * M + 31) / 32), dim3(16, 16), sampled.get(), sf_w,
+                  n * M, c, c, feat.get());
       g_profile.tag("describe aggregate");
-      launch(k_sddh_aggregate_tile<R, 1>, static_cast<long long>(n) * dim, feat.get(), n, M * c, dim, agg_w, d.get());
+      launch_grid(k_sddh_gemm<R, false>, dim3((dim + 31) / 32, (n + 31) / 32), dim3(16, 16), feat.get(), agg_w, n, dim,
+                  M * c, d.get());
       g_profile.tag("describe normalize");
-      launch(k_normalize_rows, n, d.get(), n, dim);
+      launch(k_normalize_rows_warp, static_cast<long long>(n) * 32, d.get(), n, dim);
       d.download(desc->data() + static_cast<size_t>(begin) * dim, d.size());
     }
   }
@@ -2019,6 +3291,7 @@ class CudaOps : public Ops {
   const float* param_f32(const Param& p) { return cached<float>(params_f32_, p, 0); }
   const float* param_tiled_f32(const Param& p, int tile) { return cached<float>(params_f32_, p, tile); }
 
+  int cc_major_ = 0;
   PoolPtr pool_;
   std::map<std::pair<const float*, int>, const void*> params_, params_f32_;
   std::vector<void*> params_owned_;

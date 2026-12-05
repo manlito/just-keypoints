@@ -30,22 +30,23 @@ Milliseconds per image, from an 8-bit image in host memory to keypoints and desc
 
 | Size | Metal FP32 | Metal FP16 | PyTorch MPS | CUDA FP32 | CUDA FP16 | PyTorch CUDA |
 |---|---|---|---|---|---|---|
-| 640x480 | 8.3 | 7.2 | 13.1 | 15.2 | 13.4 | 15.6 |
-| 1241x376 | 10.3 | 8.7 | 19.2 | 19.6 | 17.5 | 22.2 |
-| 1024x768 | 13.8 | 11.3 | 28.9 | 26.8 | 24.5 | 31.8 |
-| 1920x1080 | 30.2 | 23.3 | 74.8 | 59.1 | 53.9 | 77.3 |
+| 640x480 | 8.3 | 7.2 | 13.1 | 10.5 | 6.4 | 15.6 |
+| 1241x376 | 10.3 | 8.7 | 19.2 | 13.1 | 8.0 | 22.2 |
+| 1024x768 | 13.8 | 11.3 | 28.9 | 14.9 | 12.3 | 31.8 |
+| 1920x1080 | 30.2 | 23.3 | 74.8 | 34.2 | 28.4 | 77.3 |
 
-Metal and MPS on an M5 Pro (macOS 26); CUDA on an RTX 2070 Max-Q laptop (CUDA 13.4, PyTorch 2.15). PyTorch runs
-the original ALIKED. The CPU backend, for scale: 66 ms on the M5 Pro and 355 ms on the laptop at 640x480.
+Metal and MPS on an M5 Pro (macOS 26); CUDA on an RTX 2070 Max-Q laptop (i7-9750H, CUDA 13.4, PyTorch 2.15).
+PyTorch runs the original ALIKED. The CPU backend, for scale: 38 ms on the M5 Pro and 67 ms on the laptop
+(AVX2, 6C/12T) at 640x480.
 
-WebGPU, natively through Dawn on the same M5 Pro:
+WebGPU, natively through Dawn on the same M5 Pro (Metal) and RTX 2070 Max-Q laptop (Vulkan):
 
-| Size | Metal FP32 | WebGPU FP32 | Metal FP16 | WebGPU FP16 |
-|---|---|---|---|---|
-| 640x480 | 8.4 | 10.1 | 7.3 | 8.8 |
-| 1241x376 | 10.6 | 12.7 | 8.7 | 11.0 |
-| 1024x768 | 13.9 | 17.1 | 11.2 | 15.2 |
-| 1920x1080 | 29.7 | 38.0 | 23.2 | 33.3 |
+| Size | M5 Metal FP32 | M5 WebGPU FP32 | M5 WebGPU FP16 | RTX 2070 WebGPU FP32 | RTX 2070 WebGPU FP16 |
+|---|---|---|---|---|---|
+| 640x480 | 8.4 | 10.1 | 8.8 | 12.6 | 11.3 |
+| 1241x376 | 10.6 | 12.7 | 11.0 | 14.0 | 12.5 |
+| 1024x768 | 13.9 | 17.1 | 15.2 | 18.4 | 16.4 |
+| 1920x1080 | 29.7 | 38.0 | 33.3 | 42.2 | 37.9 |
 
 In Chrome on the same machine: 12-13 ms at 640x480 in FP32 and 10 ms in FP16. <a href="bench/index.html">The benchmark
 page</a> measures the same sizes in your browser, for ALIKED or RaCo.
@@ -70,19 +71,34 @@ Metal and WebGPU, 99.0 % or more of the keypoints are the same (mean 99.4 %); on
 
 | Size | CPU | Metal FP32 | Metal FP16 | WebGPU FP32 | WebGPU FP16 | PyTorch MPS |
 |---|---|---|---|---|---|---|
-| 640x480 | 21.9 | 3.9 | 3.3 | 4.0 | 3.9 | 4.3 |
-| 1241x376 | 28.2 | 4.3 | 3.6 | 4.4 | 4.2 | 4.3 |
-| 1024x768 | 46.0 | 5.5 | 4.4 | 5.8 | 5.4 | 5.5 |
-| 1920x1080 | 98.4 | 10.6 | 8.2 | 12.1 | 11.2 | 9.9 |
+| 640x480 | 14.7 | 3.9 | 3.3 | 4.0 | 3.9 | 4.3 |
+| 1241x376 | 18.8 | 4.3 | 3.6 | 4.4 | 4.2 | 4.3 |
+| 1024x768 | 35.9 | 5.5 | 4.4 | 5.8 | 5.4 | 5.5 |
+| 1920x1080 | 81.6 | 10.6 | 8.2 | 12.1 | 11.2 | 9.9 |
 
-On the RTX 2070 Max-Q laptop (CUDA 13.4, PyTorch 2.15):
+On the RTX 2070 Max-Q laptop (i7-9750H, CUDA 13.4, Dawn Vulkan, PyTorch 2.15):
 
-| Size | CUDA FP32 | CUDA FP16 | PyTorch CUDA |
+| Size | CPU | CUDA FP32 | CUDA FP16 | WebGPU FP32 | WebGPU FP16 | PyTorch CUDA |
+|---|---|---|---|---|---|---|
+| 640x480 | 21.4 | 4.2 | 2.6 | 4.7 | 4.9 | 10.1 |
+| 1241x376 | 24.7 | 4.5 | 3.2 | 4.5 | 4.3 | 9.0 |
+| 1024x768 | 51.0 | 6.4 | 4.8 | 6.4 | 5.7 | 9.3 |
+| 1920x1080 | 110.7 | 14.8 | 12.1 | 15.7 | 14.9 | 17.5 |
+
+Shared-memory tiled 3x3 and stride-2 convolutions, Turing+ Tensor Core WMMA in CUDA FP16, single-pass 2D
+max-pooling and device-side radix top-k selection (zero host round trips) keep both CUDA and WebGPU ahead of
+PyTorch across all sizes.
+
+## RaCo
+
+Milliseconds per image, top-k 1000, on the RTX 2070 Max-Q laptop (FP32 only; fused reflect-padded 3x3 convolutions
+and lazy pyramid concatenation):
+
+| Size | CPU | CUDA FP32 | WebGPU FP32 |
 |---|---|---|---|
-| 640x480 | 10.3 | 5.7 | 10.1 |
-| 1241x376 | 11.2 | 6.6 | 9.0 |
-| 1024x768 | 12.8 | 9.8 | 9.3 |
-| 1920x1080 | 23.7 | 22.2 | 17.5 |
+| 640x480 | 418.3 | 45.6 | 33.1 |
+| 1024x768 | 1343.5 | 111.3 | 76.3 |
+| 1920x1080 | 3564.1 | 293.9 | 200.0 |
 
-The convolutions are ALIKED's kernels, not tuned for XFeat: at 1920x1080 the 64-channel 3x3 layers at 1/8
-resolution take about a third of the GPU time, and the top-k selection's round trips to the host a tenth.
+WebGPU runs faster than CUDA FP32 on RaCo's compute-bound 64→64 3x3 covariance head because WGSL contracts
+multiply-adds into FMA while CUDA FP32 compiles with `--fmad=false` for bit-close agreement with the CPU backend.

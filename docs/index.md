@@ -23,6 +23,8 @@ their authors'. For real work, ALIKED, RaCo and XFeat are the projects to depend
   RTX 2070 laptop (CUDA), about 12 ms in Chrome (WebGPU), each with 1000 keypoints and descriptors.
 - **One small C API**: give it pixels, get back keypoint positions, scores and L2-normalized
   descriptors (128-dimensional from ALIKED, also for RaCo's keypoints, 64 from XFeat).
+- **Grid mode**: keypoints spread over the whole image, the best of each grid cell instead of the best
+  overall, with any model and backend.
 - **Not in scope**: matching. The library stops at keypoints and descriptors; the demo's matcher lives in
   the demo.
 

@@ -91,7 +91,7 @@ JKP_CUDA_PROFILE=1 build/release/jkp bench image.png --backend cuda     # kernel
 JKP_WEBGPU_PROFILE=2 build/release/jkp bench image.png --backend webgpu # kernel time per operation
 ```
 
-Options: `--backend cpu|cuda|metal|webgpu`, `--device N`, `--precision fp32|fp16`, `--top-k K`, `--scores-th T`, `--n-limit N`, `--weights file.jkpw`, `--threads N`, `--gray`.
+Options: `--backend cpu|cuda|metal|webgpu`, `--device N`, `--precision fp32|fp16`, `--top-k K`, `--scores-th T`, `--n-limit N`, `--grid CxR`, `--weights file.jkpw`, `--threads N`, `--gray`.
 
 ## C API
 
@@ -110,6 +110,29 @@ if (jkp_extract(ctx, &image, &r) == 0) {
 }
 jkp_destroy(ctx);
 ```
+
+## Grid mode
+
+The best keypoints of an image crowd into its most textured parts, which leaves the rest of it with few or none.
+Grid mode spreads them over the image: it keeps the same number, but the best ones of each cell of a grid
+instead of the best overall.
+
+```sh
+build/release/jkp extract image.png --top-k 2048 --grid 16x12 --out features.jkpt
+```
+
+C API: `config.grid_cols = 16; config.grid_rows = 12;`. Python: `jkp.Extractor(top_k=2048, grid=(16, 12))`.
+Browser: `jkp.create({ topK: 2048, grid: [16, 12], ... })`.
+
+- The count is the usual one: `top_k`, or `max_keypoints` above `score_threshold` in threshold mode (RaCo and
+  XFeat: their `top_k`). Only the choice changes.
+- Keypoints are taken in rounds: each round takes the next best keypoint of every cell that has one left, best
+  first within the round. A cell with few keypoints (sky, a blank wall) gives its share to the others, so the
+  count is reached whenever the image has that many local maxima.
+- The result is in round order, so any prefix of it is spread as evenly as the whole.
+- Every model (ALIKED, RaCo, XFeat) and every backend. The backend returns every candidate and the grid picks
+  on the host, before the descriptors are computed where the model allows. On a 12 MP photo with 2048
+  keypoints and a 16x12 grid it adds about 5 ms to ALIKED and 8-10 ms to XFeat on Metal and WebGPU.
 
 ## Precision
 

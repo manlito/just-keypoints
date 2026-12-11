@@ -1,5 +1,6 @@
 #include "models/aliked/aliked.h"
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -105,7 +106,29 @@ void Aliked::extract(Ops& ops, const uint8_t* data, int width, int height, int s
   dense(ops, data, width, height, stride, channels, sink, &feature_map, &score_map);
 
   Keypoints kpts;
-  ops.detect(score_map, detect, &kpts);
+  const float wh[2] = {static_cast<float>(width - 1), static_cast<float>(height - 1)};
+  if (!detect.grid.on()) {
+    ops.detect(score_map, detect, &kpts);
+  } else {
+    // Every local maximum (above the threshold in threshold mode), then the grid keeps the cap.
+    DetectParams all = detect;
+    all.top_k = -1;
+    if (detect.top_k > 0) all.scores_th = std::numeric_limits<float>::min();
+    all.n_limit = std::numeric_limits<int>::max();
+    Keypoints cand;
+    ops.detect(score_map, all, &cand);
+    std::vector<float> xy(cand.xy_norm.size());
+    for (size_t i = 0; i < xy.size(); ++i) xy[i] = wh[i % 2] * (cand.xy_norm[i] + 1.0f) / 2.0f;
+    const int k = detect.top_k > 0 ? detect.top_k : detect.n_limit;
+    const std::vector<int> idx = grid_select(xy.data(), cand.score.data(), cand.n(), width, height, detect.grid, k);
+    kpts.xy_norm.resize(2 * idx.size());
+    kpts.score.resize(idx.size());
+    for (size_t i = 0; i < idx.size(); ++i) {
+      kpts.xy_norm[2 * i] = cand.xy_norm[2 * static_cast<size_t>(idx[i])];
+      kpts.xy_norm[2 * i + 1] = cand.xy_norm[2 * static_cast<size_t>(idx[i]) + 1];
+      kpts.score[i] = cand.score[idx[i]];
+    }
+  }
   ops.describe(feature_map, kpts, sddh_, &out->desc);
 
   out->n = kpts.n();
@@ -114,7 +137,6 @@ void Aliked::extract(Ops& ops, const uint8_t* data, int width, int height, int s
   out->rank.clear();
   out->cov.clear();
   out->xy.resize(2 * static_cast<size_t>(out->n));
-  const float wh[2] = {static_cast<float>(width - 1), static_cast<float>(height - 1)};
   for (int i = 0; i < 2 * out->n; ++i) out->xy[i] = wh[i % 2] * (kpts.xy_norm[i] + 1.0f) / 2.0f;
 }
 

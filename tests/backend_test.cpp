@@ -215,7 +215,7 @@ int run_xfeat(const jkp::Weights& weights, const std::string& backend) {
     Run r[2];
     jkp::Ops* ops[2] = {cpu.get(), gpu.get()};
     for (int b = 0; b < 2; ++b)
-      model.extract(*ops[b], image.data(), c.w, c.h, stride, c.channels, c.top_k, &r[b].out,
+      model.extract(*ops[b], image.data(), c.w, c.h, stride, c.channels, c.top_k, {}, &r[b].out,
                     [&](const char* name, const jkp::TensorPtr& t) {
                       std::vector<float>& v = r[b].stages[name];
                       v.resize(static_cast<size_t>(t->c) * t->h * t->w);

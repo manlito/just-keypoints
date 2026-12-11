@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
     jkp::Xfeat model(weights);
     auto ops = make_backend(backend);
     jkp::Features out;
-    model.extract(*ops, image.data(), w, h, 0, 3, golden.meta_int("top_k"), &out,
+    model.extract(*ops, image.data(), w, h, 0, 3, golden.meta_int("top_k"), {}, &out,
                   [&](const char* name, const jkp::TensorPtr& t) {
                     std::vector<float> v(static_cast<size_t>(t->c) * t->h * t->w);
                     t->read(v.data());

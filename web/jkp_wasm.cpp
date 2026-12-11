@@ -29,7 +29,7 @@ EMSCRIPTEN_KEEPALIVE int jkpw_backend_available(int backend) {
 EMSCRIPTEN_KEEPALIVE Handle* jkpw_create(int backend, int precision, const void* weights, int weights_size,
                                          const void* descriptor_weights, int descriptor_weights_size, int top_k,
                                          float score_threshold, int max_keypoints, int skip_ranker,
-                                         int skip_covariance) {
+                                         int skip_covariance, int grid_cols, int grid_rows) {
   jkp_config config;
   jkp_config_default(&config);
   config.backend = static_cast<jkp_backend>(backend);
@@ -46,6 +46,8 @@ EMSCRIPTEN_KEEPALIVE Handle* jkpw_create(int backend, int precision, const void*
   config.max_keypoints = max_keypoints;
   config.skip_ranker = skip_ranker;
   config.skip_covariance = skip_covariance;
+  config.grid_cols = grid_cols;
+  config.grid_rows = grid_rows;
   jkp_ctx* ctx = jkp_create(&config);
   if (!ctx) return nullptr;
   Handle* h = new (std::nothrow) Handle;

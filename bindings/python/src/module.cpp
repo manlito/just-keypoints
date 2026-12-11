@@ -5,6 +5,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -86,7 +87,7 @@ class Extractor {
   Extractor(const std::string& backend, const std::string& model, nb::handle weights, int top_k,
             float score_threshold, int max_keypoints, int num_threads, int device,
             std::optional<std::string> descriptor, nb::handle descriptor_weights, bool skip_ranker,
-            bool skip_covariance, const std::string& precision)
+            bool skip_covariance, const std::string& precision, std::optional<std::pair<int, int>> grid)
       : backend_(parse_backend(backend)), model_(model), descriptor_(std::move(descriptor)) {
     if (precision != "fp32" && precision != "fp16")
       throw nb::value_error(("unknown precision '" + precision + "'; fp32 or fp16").c_str());
@@ -105,6 +106,7 @@ class Extractor {
     c.top_k = top_k;
     c.score_threshold = score_threshold;
     c.max_keypoints = max_keypoints;
+    if (grid) c.grid_cols = grid->first, c.grid_rows = grid->second;
     c.num_threads = num_threads;
     c.device = device;
     if (descriptor_) c.descriptor = descriptor_->c_str();
@@ -219,11 +221,12 @@ NB_MODULE(_core, m) {
                         "A model on a backend, ready to extract keypoints. Made once, used for many images. "
                         "Calls from several threads are serialized.")
       .def(nb::init<const std::string&, const std::string&, nb::handle, int, float, int, int, int,
-                    std::optional<std::string>, nb::handle, bool, bool, const std::string&>(),
+                    std::optional<std::string>, nb::handle, bool, bool, const std::string&,
+                    std::optional<std::pair<int, int>>>(),
            nb::kw_only(), "backend"_a = "cpu", "model"_a = "aliked-n16", "weights"_a = nb::none(),
            "top_k"_a = -1, "score_threshold"_a = 0.2f, "max_keypoints"_a = 5000, "num_threads"_a = 0,
            "device"_a = 0, "descriptor"_a = nb::none(), "descriptor_weights"_a = nb::none(),
-           "skip_ranker"_a = false, "skip_covariance"_a = false, "precision"_a = "fp32",
+           "skip_ranker"_a = false, "skip_covariance"_a = false, "precision"_a = "fp32", "grid"_a = nb::none(),
            "backend: 'cpu', 'cuda', 'metal' or 'webgpu'.\n"
            "model: 'aliked-n16' (keypoints and descriptors), 'raco' (keypoints with ranker scores and "
            "covariances, no descriptors) or 'xfeat' (a light detector with 64-dim descriptors).\n"
@@ -231,6 +234,9 @@ NB_MODULE(_core, m) {
            "top_k > 0 keeps the top_k best keypoints; otherwise every keypoint with score > score_threshold, "
            "at most max_keypoints. raco: always the top_k best (2048 when top_k <= 0); xfeat: the top_k best "
            "above its own threshold (4096 when top_k <= 0).\n"
+           "grid: (cols, rows) spreads the kept keypoints over that grid of the image instead of keeping the "
+           "best ones overall; they come in rounds (the next best of every cell), so any prefix is spread "
+           "too. None: off.\n"
            "num_threads: CPU worker threads, 0 = all. device: GPU index.\n"
            "descriptor: 'aliked-n16' describes raco's keypoints (descriptor_weights as weights).\n"
            "skip_ranker, skip_covariance: raco leaves out that head (its output is None).\n"

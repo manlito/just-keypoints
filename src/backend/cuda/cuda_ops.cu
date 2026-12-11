@@ -2964,10 +2964,12 @@ class CudaOps : public Ops {
     // The best top_k of the maxima; suppressed pixels (zero) are not keypoints.
     g_profile.tag("detect_raco select");
     Selection select(pool_, nms.get(), n);
-    const int kept = std::min(std::max(params.top_k, 0), select.count(kGreater, 0.0f));
+    const int maxima = select.count(kGreater, 0.0f);
+    const int kept = params.all ? maxima : std::min(std::max(params.top_k, 0), maxima);
     if (kept == 0) return;
     Buffer<int> idx(pool_, kept);
-    select.top(kept, idx.get());
+    if (params.all) select.write(kGreater, 0.0f, kept, idx.get());
+    else select.top(kept, idx.get());
 
     // Refinement and sampling of the kept keypoints only.
     const size_t nk = static_cast<size_t>(kept);
@@ -3093,11 +3095,13 @@ class CudaOps : public Ops {
     }
     g_profile.tag("detect_xfeat select");
     Selection select(pool_, score.get(), n);
-    const int kept = std::min(std::max(params.top_k, 0), select.count(kGreater, 0.0f));
+    const int passing = select.count(kGreater, 0.0f);
+    const int kept = params.all ? passing : std::min(std::max(params.top_k, 0), passing);
     if (kept == 0) return;
     const size_t nk = static_cast<size_t>(kept);
     Buffer<int> idx(pool_, nk), pix(pool_, 2 * nk);
-    select.top(kept, idx.get());
+    if (params.all) select.write(kGreater, 0.0f, kept, idx.get());
+    else select.top(kept, idx.get());
     g_profile.tag("detect_xfeat describe");
     Buffer<float> desc(pool_, nk * dim), s(pool_, nk);
     launch(k_xfeat_describe<R>, static_cast<long long>(kept) * dim, f.as<R>(), dim, h8, w8, score.get(), idx.get(), kept,

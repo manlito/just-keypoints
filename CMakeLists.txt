@@ -106,6 +106,7 @@ add_custom_command(
 
 add_library(jkp
   src/core/api.cpp
+  src/core/grid.cpp
   src/core/ops.cpp
   src/core/weights.cpp
   src/models/aliked/aliked.cpp
@@ -214,6 +215,11 @@ endif()
 
 if(JKP_BUILD_TESTS)
   enable_testing()
+  # Grid mode on every backend of the build, through the C API.
+  add_executable(grid_test tests/grid_test.cpp)
+  target_include_directories(grid_test PRIVATE src)
+  target_link_libraries(grid_test PRIVATE jkp)
+  add_test(NAME grid COMMAND grid_test "${CMAKE_CURRENT_SOURCE_DIR}/weights")
   add_executable(golden_test tests/golden_test.cpp)
   target_include_directories(golden_test PRIVATE src)
   target_link_libraries(golden_test PRIVATE jkp)

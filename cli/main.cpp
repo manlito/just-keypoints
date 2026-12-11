@@ -45,6 +45,7 @@ int usage() {
                "  --top-k K         keep the K best keypoints (default: threshold mode; raco: 2048, xfeat: 4096)\n"
                "  --scores-th T     score threshold (default 0.2)\n"
                "  --n-limit N       maximum keypoints in threshold mode (default 5000)\n"
+               "  --grid CxR        spread the kept keypoints over a C x R grid (e.g. 8x6)\n"
                "  --threads N       CPU worker threads (default: all)\n"
                "  --gray            feed the image as 8-bit grayscale\n");
   return 2;
@@ -94,6 +95,9 @@ int main(int argc, char** argv) {
     else if (a == "--top-k") config.top_k = std::atoi(value());
     else if (a == "--scores-th") config.score_threshold = static_cast<float>(std::atof(value()));
     else if (a == "--n-limit") config.max_keypoints = std::atoi(value());
+    else if (a == "--grid") {
+      if (std::sscanf(value(), "%dx%d", &config.grid_cols, &config.grid_rows) != 2) return usage();
+    }
     else if (a == "--threads") config.num_threads = std::atoi(value());
     else if (a == "--runs") runs = std::atoi(value());
     else if (a == "--warmup") warmup = std::atoi(value());

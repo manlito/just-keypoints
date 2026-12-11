@@ -104,6 +104,21 @@ def test_xfeat(image):
     assert (f.score > 0).all() and (np.diff(f.score) <= 0).all()
 
 
+@pytest.mark.parametrize("model", ["aliked-n16", "raco", "xfeat"])
+def test_grid(image, model):
+    h, w = image.shape[:2]
+    best = jkp.Extractor(model=model, top_k=200).extract(image)
+    grid = jkp.Extractor(model=model, top_k=200, grid=(8, 6)).extract(image)
+    assert grid.n == 200
+
+    def cells(f):
+        cx = np.clip(((f.xy[:, 0] + 0.5) * 8 / w).astype(int), 0, 7)
+        cy = np.clip(((f.xy[:, 1] + 0.5) * 6 / h).astype(int), 0, 5)
+        return len(set(zip(cx, cy)))
+
+    assert cells(grid) >= cells(best)
+
+
 def test_errors():
     with pytest.raises(ValueError):
         jkp.Extractor(backend="tpu")
@@ -115,6 +130,8 @@ def test_errors():
         jkp.Extractor(weights=b"not a weights file")
     with pytest.raises(RuntimeError):
         jkp.Extractor(model="aliked-n32")  # not built in
+    with pytest.raises(RuntimeError, match="grid"):
+        jkp.Extractor(grid=(4, 0))
     with pytest.raises(TypeError):
         jkp.Extractor(weights=3)
     for b in ("cuda", "metal", "webgpu"):

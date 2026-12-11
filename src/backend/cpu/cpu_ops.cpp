@@ -1706,10 +1706,12 @@ class CpuOps : public Ops {
     idx.reserve(static_cast<size_t>(std::min(n, std::max(params.top_k * 4, 4096))));
     for (int i = 0; i < n; ++i)
       if (prob[i] == pooled[i] && prob[i] >= FLT_MIN) idx.push_back(i);
-    int count = std::min(std::max(params.top_k, 0), static_cast<int>(idx.size()));
-    std::partial_sort(idx.begin(), idx.begin() + count, idx.end(),
-                      [&](int a, int b) { return prob[a] != prob[b] ? prob[a] > prob[b] : a < b; });
-    idx.resize(count);
+    if (!params.all) {
+      int count = std::min(std::max(params.top_k, 0), static_cast<int>(idx.size()));
+      std::partial_sort(idx.begin(), idx.begin() + count, idx.end(),
+                        [&](int a, int b) { return prob[a] != prob[b] ? prob[a] > prob[b] : a < b; });
+      idx.resize(count);
+    }
 
     out->xy.resize(2 * idx.size());
     out->score.resize(idx.size());
@@ -2035,12 +2037,20 @@ class CpuOps : public Ops {
       bilinear_setup(xfeat_source(px, W, w8), xfeat_source(py, H, h8), w8, h8, bi, bw);
       score[j] = px == 0 && py == 0 ? -1.0f : hv * bilinear_apply(rel_d, bi, bw);
     }
-    std::vector<int> order(cand.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[a] > score[b]; });
-    int count = std::min(static_cast<int>(order.size()), std::max(params.top_k, 0));
-    while (count > 0 && !(score[order[count - 1]] > 0)) --count;
-    order.resize(count);
+    std::vector<int> order;
+    int count = 0;
+    if (params.all) {
+      for (int j = 0; j < static_cast<int>(cand.size()); ++j)
+        if (score[j] > 0) order.push_back(j);
+      count = static_cast<int>(order.size());
+    } else {
+      order.resize(cand.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[a] > score[b]; });
+      count = std::min(static_cast<int>(order.size()), std::max(params.top_k, 0));
+      while (count > 0 && !(score[order[count - 1]] > 0)) --count;
+      order.resize(count);
+    }
 
     const int dim = f.c;
     out->dim = dim;

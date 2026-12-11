@@ -74,6 +74,10 @@ jkp_ctx* jkp_create(const jkp_config* config) {
     ctx->raco_options.top_k = config->top_k;
     ctx->raco_options.ranker = !config->skip_ranker;
     ctx->raco_options.covariance = !config->skip_covariance;
+    if (config->grid_cols < 0 || config->grid_rows < 0 || (config->grid_cols > 0) != (config->grid_rows > 0))
+      throw std::runtime_error("grid mode needs both grid_cols and grid_rows > 0 (both 0: off)");
+    const jkp::Grid grid{config->grid_cols, config->grid_rows};
+    ctx->raco_options.grid = grid;
     if (config->descriptor && *config->descriptor && !((ctx->model || ctx->xfeat) && kind == config->descriptor)) {
       std::string name = config->descriptor;
       if (!ctx->raco) throw std::runtime_error("'" + kind + "' has its own descriptors; a descriptor model needs raco");
@@ -114,6 +118,7 @@ jkp_ctx* jkp_create(const jkp_config* config) {
     ctx->detect.top_k = config->top_k;
     ctx->detect.scores_th = config->score_threshold;
     ctx->detect.n_limit = config->max_keypoints;
+    ctx->detect.grid = grid;
     return ctx.release();
   } catch (const std::exception& e) {
     g_error = e.what();
@@ -135,7 +140,7 @@ int jkp_extract(jkp_ctx* ctx, const jkp_image* image, jkp_result* result) {
     }
     if (ctx->xfeat)
       ctx->xfeat->extract(*ctx->ops, image->data, image->width, image->height, image->stride, channels,
-                          ctx->detect.top_k, &ctx->features);
+                          ctx->detect.top_k, ctx->detect.grid, &ctx->features);
     else if (!ctx->raco)
       ctx->model->extract(*ctx->ops, image->data, image->width, image->height, image->stride, channels, ctx->detect,
                           &ctx->features);

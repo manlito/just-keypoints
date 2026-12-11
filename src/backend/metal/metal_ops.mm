@@ -459,6 +459,13 @@ class Selection {
     ctx_->run_groups("k_rank_sort_dev", MTLSizeMake((max_best + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1), v_,
                      unsorted.view(), state, dst);
   }
+  // Every element > 0 (count() must have returned `count`), in raster order, with state[4] = count as
+  // top_dev leaves it. state: a host buffer.
+  void write_all(int count, const View& dst, Buffer<unsigned>& state) {
+    std::fill_n(state.host(), 5, 0u);
+    state.host()[4] = static_cast<unsigned>(count);
+    write(kGreater, 0.0f, count, dst);
+  }
   void top(int best, const View& dst) {
     Buffer<unsigned> state(ctx_, 5);
     top_dev(best, dst, state.view(), false);
@@ -1024,18 +1031,19 @@ class MetalOps : public Ops {
     // The best top_k of the maxima; suppressed pixels (zero) are not keypoints.
     // For moderate top_k (<= 8192) clamp on device so the entire frame runs with one single sync.
     Selection select(ctx_, nms.view(), n);
-    const int req = std::min(std::max(params.top_k, 0), n);
+    const int req = params.all ? n : std::min(std::max(params.top_k, 0), n);
     if (req == 0) return;
     int max_kept = req;
     bool clamp_on_dev = true;
-    if (req > 8192) {
+    if (req > 8192 || params.all) {
       max_kept = std::min(req, select.count(kGreater, 0.0f));
       if (max_kept == 0) return;
       clamp_on_dev = false;
     }
-    Buffer<unsigned> state(ctx_, 5);
+    Buffer<unsigned> state(ctx_, 5, params.all);
     Buffer<int> idx(ctx_, max_kept);
-    select.top_dev(max_kept, idx.view(), state.view(), clamp_on_dev);
+    if (params.all) select.write_all(max_kept, idx.view(), state);
+    else select.top_dev(max_kept, idx.view(), state.view(), clamp_on_dev);
 
     // Refinement and sampling of the kept keypoints only. A missing map binds the logits as a dummy input
     // and a one-element dummy output.
@@ -1144,18 +1152,19 @@ class MetalOps : public Ops {
       ctx_->run("k_xfeat_score", n, heat.view(), pooled.view(), rel.d(), H, W, params.threshold, score.view());
     }
     Selection select(ctx_, score.view(), n);
-    const int req = std::min(std::max(params.top_k, 0), n);
+    const int req = params.all ? n : std::min(std::max(params.top_k, 0), n);
     if (req == 0) return;
     int max_kept = req;
     bool clamp_on_dev = true;
-    if (req > 8192) {
+    if (req > 8192 || params.all) {
       max_kept = std::min(req, select.count(kGreater, 0.0f));
       if (max_kept == 0) return;
       clamp_on_dev = false;
     }
-    Buffer<unsigned> state(ctx_, 5);
+    Buffer<unsigned> state(ctx_, 5, params.all);
     Buffer<int> idx(ctx_, max_kept), pix(ctx_, 2 * static_cast<size_t>(max_kept));
-    select.top_dev(max_kept, idx.view(), state.view(), clamp_on_dev);
+    if (params.all) select.write_all(max_kept, idx.view(), state);
+    else select.top_dev(max_kept, idx.view(), state.view(), clamp_on_dev);
     Buffer<float> desc(ctx_, static_cast<size_t>(max_kept) * dim), s(ctx_, max_kept);
     ctx_->run("k_xfeat_describe", static_cast<long long>(max_kept) * dim, f.d(), dim, h8, w8, score.view(), idx.view(),
               state.view(), desc.view(), s.view(), pix.view());

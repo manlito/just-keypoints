@@ -40,6 +40,13 @@ device to a multiple of 32.
 
 Both are the original ALIKED's selection modes, and give the original's keypoints.
 
+The best keypoints crowd into the most textured parts of the image. Grid mode spreads them out:
+`config.grid_cols = 16; config.grid_rows = 12;` keeps the same number of keypoints (the cap above), but picks
+the best ones of each grid cell instead of the best overall. They are picked in rounds, the next best of every
+cell per round, so a cell with few candidates gives its share to the others. The result comes in round order:
+any prefix of it is spread too. Grid mode works with every model and backend; on a 12 MP photo it costs
+about 5 ms (ALIKED) to 10 ms (XFeat) on a GPU.
+
 ## FP32 and FP16
 
 FP32 is the default on every backend and matches the original network. On the GPU backends
@@ -62,6 +69,7 @@ jkp bench image.png --backend cuda --precision fp16 --runs 20
 | `--precision fp32\|fp16` | precision (default `fp32`) |
 | `--top-k K` | keep the K best keypoints |
 | `--scores-th T`, `--n-limit N` | threshold mode: score threshold and the cap |
+| `--grid CxR` | grid mode: spread the kept keypoints over a C x R grid, e.g. `16x12` |
 | `--weights file.jkpw` | weights file instead of the embedded weights |
 | `--threads N` | CPU worker threads (default: all) |
 | `--gray` | read the image as grayscale |

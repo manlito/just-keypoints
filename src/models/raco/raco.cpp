@@ -107,6 +107,8 @@ void Raco::extract(Ops& ops, const uint8_t* data, int width, int height, int str
 
   RacoDetectParams params = detect_;
   if (options.top_k > 0) params.top_k = options.top_k;
+  const int keep_k = params.top_k;
+  params.all = options.grid.on();  // every local maximum; the grid picks keep_k
   RacoKeypoints kpts;
   ops.detect_raco(logits, ranker_map, cholesky_raw, params, &kpts);
 
@@ -125,6 +127,8 @@ void Raco::extract(Ops& ops, const uint8_t* data, int width, int height, int str
     c[1] = c[2] = l11 * l21;
     c[3] = l21 * l21 + l22 * l22;
   }
+  if (options.grid.on())
+    keep(out, grid_select(out->xy.data(), out->score.data(), out->n, width, height, options.grid, keep_k));
 }
 
 }  // namespace jkp

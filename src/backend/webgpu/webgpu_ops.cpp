@@ -1283,10 +1283,12 @@ class WebGpuOps : public Ops {
 
     // The best top_k of the maxima; suppressed pixels (zero) are not keypoints.
     Selection select(ctx_, nms.view(), n);
-    const int kept = std::min(std::max(params.top_k, 0), select.count(kGreater, 0.0f));
+    const int maxima = select.count(kGreater, 0.0f);
+    const int kept = params.all ? maxima : std::min(std::max(params.top_k, 0), maxima);
     if (kept == 0) return;
     Buffer<int> idx(ctx_, kept);
-    select.top(kept, idx.view());
+    if (params.all) select.write(kGreater, 0.0f, kept, idx.view());
+    else select.top(kept, idx.view());
 
     // Refinement and sampling of the kept keypoints only, into one buffer (see k_raco_refine). A missing map
     // binds the logits as a dummy input.
@@ -1407,11 +1409,13 @@ class WebGpuOps : public Ops {
       ctx_->run("k_xfeat_score", n, heat.view(), pooled.view(), rel.d(), score.view(), H, W, params.threshold);
     }
     Selection select(ctx_, score.view(), n);
-    const int kept = std::min(std::max(params.top_k, 0), select.count(kGreater, 0.0f));
+    const int passing = select.count(kGreater, 0.0f);
+    const int kept = params.all ? passing : std::min(std::max(params.top_k, 0), passing);
     if (kept == 0) return;
     const size_t nk = static_cast<size_t>(kept);
     Buffer<int> idx(ctx_, nk), pix(ctx_, 2 * nk);
-    select.top(kept, idx.view());
+    if (params.all) select.write(kGreater, 0.0f, kept, idx.view());
+    else select.top(kept, idx.view());
     Buffer<float> desc(ctx_, nk * dim), s(ctx_, nk);
     ctx_->run("k_xfeat_describe", static_cast<long long>(kept) * dim, f.d(), score.view(), idx.view(), desc.view(),
               s.view(), pix.view(), dim, h8, w8, kept);

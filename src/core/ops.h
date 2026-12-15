@@ -104,6 +104,11 @@ class Ops {
   virtual TensorPtr l2_normalize_crop(const TensorPtr& x, int left, int top, int width, int height) {
     return crop(l2_normalize(x), left, top, width, height);
   }
+  // add(residual, conv2d(x, weight, bias, Act::None), act).
+  virtual TensorPtr conv2d_add(const TensorPtr& x, const Param& weight, const Param* bias, const TensorPtr& residual,
+                               Act act) {
+    return add(residual, conv2d(x, weight, bias, Act::None), act);
+  }
 
   // The operations below are used by RaCo only. A backend that has not implemented them yet inherits
   // these, which throw, so `normalize` (the first operation of the RaCo graph) reports it.

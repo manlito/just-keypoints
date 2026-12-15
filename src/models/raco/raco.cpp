@@ -38,7 +38,7 @@ TensorPtr Raco::apply(Ops& ops, const TensorPtr& x, const Block& b) const {
   TensorPtr y = ops.conv2d(x, *b.conv1.w, b.conv1.b, Act::Selu);
   if (!b.down.w) return ops.conv2d(y, *b.conv2.w, b.conv2.b, Act::Selu);
   y = ops.conv2d(y, *b.conv2.w, b.conv2.b, Act::None);
-  return ops.add(y, ops.conv2d(x, *b.down.w, b.down.b, Act::None), Act::Selu);
+  return ops.conv2d_add(x, *b.down.w, b.down.b, y, Act::Selu);
 }
 
 void Raco::extract(Ops& ops, const uint8_t* data, int width, int height, int stride, int channels,

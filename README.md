@@ -25,7 +25,8 @@ Milliseconds per image with 1000 keypoints (image in host memory to keypoints an
 | 1024x768 | 10.9 | 6.7 | 28.9 | 14.9 | 12.3 | 31.8 |
 | 1920x1080 | 24.7 | 14.7 | 74.8 | 34.2 | 28.4 | 77.3 |
 
-Metal and MPS on an M5 Pro, CUDA on an RTX 2070 Max-Q laptop; PyTorch runs the original ALIKED. Details in [PLAN.md](PLAN.md), M5.
+Metal and MPS on an M5 Pro, CUDA on an RTX 2070 Max-Q laptop; PyTorch runs the original ALIKED. On an RTX 4090
+(CUDA 13.2, `sm_89`): 1.7 / 2.5 / 5.4 ms in FP32, 1.0 / 1.4 / 2.8 ms in FP16. Details in [PLAN.md](PLAN.md), M5.
 WebGPU (native, Dawn): on the M5 Pro (Metal) 6.4 / 10.5 / 23.5 ms in FP32, 5.9 / 9.2 / 20.6 ms in FP16
 (in Chrome about 12 ms at 640x480); on the RTX 2070 Max-Q (Vulkan) 12.6 / 18.4 / 42.2 ms in FP32,
 11.3 / 16.4 / 37.9 ms in FP16.
@@ -116,8 +117,8 @@ jkp_destroy(ctx);
 FP32 is the default on every backend and matches the original network: the same keypoints, positions within
 3e-4 px. `--precision fp16` (C API: `config.precision = JKP_PRECISION_FP16`, GPU backends only; WebGPU needs the
 `shader-f16` feature) stores feature
-maps and weights as 16-bit floats (and uses `simdgroup_matrix` on Apple Silicon Metal and Tensor Core WMMA on
-Turing+ CUDA GPUs). It is 30-50 % faster (up to ~2x on Metal and CUDA for smaller images and XFeat) and its results
+maps and weights as 16-bit floats (and uses `simdgroup_matrix` on Apple Silicon Metal and PTX Tensor Core `mma.sync`
+on Turing+ CUDA GPUs). It is 30-50 % faster (up to ~2x on Metal and CUDA for smaller images and XFeat) and its results
 differ slightly: about 99.8 % of the
 keypoints are the same, those move by about 0.001 px (median), and their descriptors differ by about 1e-5 in
 cosine similarity. `ctest -R fp16` measures this on your machine.
@@ -226,6 +227,8 @@ pixel centres of that image, given in the original image's pixels. Milliseconds 
 | 640x480 | 13.2 | 3.0 | 1.8 | 3.4 | 4.3 |
 | 1024x768 | 31.0 | 4.4 | 2.7 | 4.5 | 5.5 |
 | 1920x1080 | 64.3 | 9.5 | 5.8 | 10.3 | 9.9 |
+
+On an RTX 4090 (CUDA 13.2, `sm_89`): 1.0 / 1.4 / 2.4 ms in FP32 and 0.5 / 0.7 / 1.4 ms in FP16.
 
 In the C API set `config.model = "xfeat"` (`dim` is 64); in Python `Extractor(model="xfeat")`; in the browser
 `jkp.create({ weightsUrl: 'xfeat.jkpw' })`.

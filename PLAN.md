@@ -443,7 +443,8 @@ one app. just-ba already ships a WebGPU backend built this way (its document 16,
   the driver. WebGPU is in no wheel. The toolkit comes from NVIDIA's redistributable archives
   (`packaging/fetch_cuda.py`) and `packaging/variant.py` turns `pyproject.toml` into a CUDA package.
 - **Release**: `.github/workflows/release.yml` runs on every push to main (a merge included) and publishes;
-  pushes that change only the notes, `docs/`, `tools/` or `web/` release nothing. By hand,
+  pushes that change only the notes, `docs/`, `tools/`, `web/` or `.github/` release nothing, so after a change to
+  the workflow itself, start it by hand. By hand,
   `gh workflow run release` builds and tests every wheel without publishing (`-f publish=true` publishes).
   The workflow chooses the version (`packaging/version.py`): the highest of the tags `vX.Y.Z` and the three
   packages' versions on PyPI with its patch bumped, or `project(VERSION)` in CMakeLists.txt when that is higher,
@@ -849,8 +850,10 @@ fewer multiplications and less memory traffic pay off, and tuning single instruc
 - **Accuracy.** 18 of 18 tests pass, golden files included. On 13 images, old and new builds against the CPU backend:
   the same FP32 keypoint sets for ALIKED and XFeat, one keypoint of difference in one image for RaCo (both builds), and
   errors of the same size.
-- **Speed**, ms at 640x480 / 1920x1080, top-k 1000: tables in `docs/accuracy-and-speed.md`. Peak GPU memory of ALIKED
-  FP32 at 1080p went from 1320 to 904 MiB, RaCo from 2368 to 2192 MiB.
+- **Speed**, L4, ms at 640x480 / 1920x1080, top-k 1000, old and new builds alternated: ALIKED FP32 3.2 / 17.6 to
+  2.4 / 12.8, FP16 1.7 / 8.2 to 1.7 / 7.5; XFeat FP32 1.5 / 6.0 to 1.2 / 4.6, FP16 0.7 / 2.7 unchanged; RaCo
+  15.5 / 115.7 to 9.6 / 67.3. Peak GPU memory of ALIKED FP32 at 1080p went from 1320 to 904 MiB, RaCo from 2368 to
+  2192 MiB.
 - **Not checked:** speed on other GPUs (the kernels compile for `sm_75`, `sm_80` and `sm_120`), CUDA 12 and Windows builds,
   and the original PyTorch models on whole images (only the golden files, which come from them).
 

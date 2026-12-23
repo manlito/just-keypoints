@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
   try {
     auto cpu = jkp::make_cpu_ops(0);
     auto gpu = make_backend(spec);
-    RandomParams rp;
+    RandomParams rp, extra;  // extra: for cases added later, so that the others keep their values
     jkp::Ops* ops[2] = {cpu.get(), gpu.get()};
     // Runs f on both backends and compares the results.
     auto both = [&](const std::string& name, const std::function<jkp::TensorPtr(jkp::Ops&, int)>& f) {
@@ -153,16 +153,16 @@ int main(int argc, char** argv) {
     {
       jkp::TensorPtr odd[2];
       for (int b = 0; b < 2; ++b) odd[b] = ops[b]->crop(f16[b], 1, 2, 67, 45);
-      const jkp::Param& w1 = rp.make({40, 16, 3, 3}, 0.1f);
-      const jkp::Param& b1 = rp.make({40}, 0.2f);
+      const jkp::Param& w1 = extra.make({40, 16, 3, 3}, 0.1f);
+      const jkp::Param& b1 = extra.make({40}, 0.2f);
       for (const auto& in : {std::vector<jkp::TensorPtr>{f16[0], f16[1]}, std::vector<jkp::TensorPtr>{odd[0], odd[1]}}) {
         const std::string size = " " + std::to_string(in[0]->w) + "x" + std::to_string(in[0]->h);
         std::vector<jkp::TensorPtr> f40 = both("conv3x3 16->40" + size, [&](jkp::Ops& o, int b) {
           return o.conv2d(in[b], w1, &b1, jkp::Act::Selu);
         });
-        const jkp::Param& w2 = rp.make({18, 40, 3, 3}, 0.1f);
-        const jkp::Param& w3 = rp.make({18, 40, 1, 1}, 0.2f);
-        const jkp::Param& b3 = rp.make({18}, 0.2f);
+        const jkp::Param& w2 = extra.make({18, 40, 3, 3}, 0.1f);
+        const jkp::Param& w3 = extra.make({18, 40, 1, 1}, 0.2f);
+        const jkp::Param& b3 = extra.make({18}, 0.2f);
         std::vector<jkp::TensorPtr> f18 = both("conv3x3 40->18" + size, [&](jkp::Ops& o, int b) {
           return o.conv2d(f40[b], w2, nullptr, jkp::Act::None);
         });
@@ -246,8 +246,8 @@ int main(int argc, char** argv) {
       }
       for (int k : {3, 5})
         for (int cout : {1, 12, 24}) {
-          const jkp::Param& wr = rp.make({cout, 16, k, k}, 0.2f);
-          const jkp::Param& br = rp.make({cout}, 0.2f);
+          const jkp::Param& wr = extra.make({cout, 16, k, k}, 0.2f);
+          const jkp::Param& br = extra.make({cout}, 0.2f);
           both("conv2d_reflect " + std::to_string(k) + "x" + std::to_string(k) + " 16->" + std::to_string(cout),
                [&](jkp::Ops& o, int b) { return o.conv2d_reflect(f16[b], wr, &br, jkp::Act::LeakyRelu); });
         }

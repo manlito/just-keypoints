@@ -810,6 +810,19 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - **WebGPU.** The residual 1x1 convolution and the 5x5 reflect convolution are single passes, 12-channel layers get
   12-channel tiles, the 1x1 convolution of the pyramid runs at each part's resolution, and bind groups are cached
   from the second image of a size on.
+- **Speed**, M5 Pro, ms at 640x480 / 1920x1080, top-k 1000, old and new builds alternated:
+
+  | Model | CPU | Metal FP32 | Metal FP16 | WebGPU FP32 | WebGPU FP16 |
+  |---|---|---|---|---|---|
+  | ALIKED, before | 38.6 / 203.0 | 6.1 / 24.2 | 4.1 / 14.4 | 6.3 / 23.0 | 5.8 / 20.1 |
+  | ALIKED, now | 11.3 / 60.4 | 5.0 / 19.5 | 4.1 / 14.3 | 6.3 / 22.9 | 5.9 / 20.5 |
+  | XFeat, before | 14.9 / 85.2 | 3.0 / 9.4 | 1.8 / 5.7 | 3.3 / 10.0 | 3.2 / 9.4 |
+  | XFeat, now | 4.2 / 18.8 | 2.0 / 7.4 | 1.8 / 5.7 | 3.3 / 10.0 | 3.3 / 9.5 |
+  | RaCo, before | 261.3 / 2055.0 | 34.5 / 222.0 | | 28.2 / 175.2 | |
+  | RaCo, now | 63.2 / 453.9 | 22.7 / 151.0 | | 25.7 / 159.6 | |
+
+  In WebAssembly (Chromium, one thread, a cloud x86-64 machine, 640x480) the CPU backend went from 2184 to 353 ms for
+  ALIKED, 698 to 87 ms for XFeat and 21.7 to 2.0 s for RaCo.
 - **Tried and dropped:** Winograd on Metal and WebGPU. One threadgroup load feeds one multiply-add there, where the direct
   kernels share it among four pixels; on the M5 Pro it was up to 26 % slower (XFeat, Metal FP16, 1080p), and gained only
   0.3 ms for XFeat on WebGPU at 640x480.

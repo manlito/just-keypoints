@@ -21,15 +21,15 @@ Milliseconds per image with 1000 keypoints (image in host memory to keypoints an
 
 | Size | Metal FP32 | Metal FP16 | PyTorch MPS | CUDA FP32 | CUDA FP16 | PyTorch CUDA |
 |---|---|---|---|---|---|---|
-| 640x480 | 6.4 | 4.1 | 13.1 | 10.5 | 6.4 | 15.6 |
-| 1024x768 | 10.9 | 6.7 | 28.9 | 14.9 | 12.3 | 31.8 |
-| 1920x1080 | 24.7 | 14.7 | 74.8 | 34.2 | 28.4 | 77.3 |
+| 640x480 | 5.0 | 4.1 | 13.1 | 10.5 | 6.4 | 15.6 |
+| 1024x768 | 8.8 | 6.6 | 28.9 | 14.9 | 12.3 | 31.8 |
+| 1920x1080 | 19.5 | 14.3 | 74.8 | 34.2 | 28.4 | 77.3 |
 
 Metal and MPS on an M5 Pro, CUDA on an RTX 2070 Max-Q laptop; PyTorch runs the original ALIKED. On an RTX 4090
 (CUDA 13.2, `sm_89`): 1.7 / 2.5 / 5.4 ms in FP32, 1.0 / 1.4 / 2.8 ms in FP16. Details in [PLAN.md](PLAN.md), M5.
-WebGPU (native, Dawn): on the M5 Pro (Metal) 6.4 / 10.5 / 23.5 ms in FP32, 5.9 / 9.2 / 20.6 ms in FP16
+WebGPU (native, Dawn): on the M5 Pro (Metal) 6.3 / 10.3 / 22.9 ms in FP32, 5.9 / 9.2 / 20.5 ms in FP16
 (in Chrome about 12 ms at 640x480); on the RTX 2070 Max-Q (Vulkan) 12.6 / 18.4 / 42.2 ms in FP32,
-11.3 / 16.4 / 37.9 ms in FP16.
+11.3 / 16.4 / 37.9 ms in FP16. The CPU backend: 11.3 / 24.9 / 60.4 ms on the M5 Pro.
 
 ## Build
 
@@ -227,9 +227,9 @@ pixel centres of that image, given in the original image's pixels. Milliseconds 
 
 | Size | CPU | Metal FP32 | Metal FP16 | WebGPU FP32 | PyTorch MPS |
 |---|---|---|---|---|---|
-| 640x480 | 13.2 | 3.0 | 1.8 | 3.4 | 4.3 |
-| 1024x768 | 31.0 | 4.4 | 2.7 | 4.5 | 5.5 |
-| 1920x1080 | 64.3 | 9.5 | 5.8 | 10.3 | 9.9 |
+| 640x480 | 4.2 | 2.0 | 1.8 | 3.3 | 4.3 |
+| 1024x768 | 7.9 | 3.2 | 2.7 | 4.4 | 5.5 |
+| 1920x1080 | 18.8 | 7.4 | 5.7 | 10.0 | 9.9 |
 
 On an RTX 4090 (CUDA 13.2, `sm_89`): 1.0 / 1.4 / 2.4 ms in FP32 and 0.5 / 0.7 / 1.4 ms in FP16.
 

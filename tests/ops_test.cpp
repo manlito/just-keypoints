@@ -148,6 +148,30 @@ int main(int argc, char** argv) {
     both("l2_normalize", [&](jkp::Ops& o, int b) { return o.l2_normalize(f16[b]); });
     both("l2_normalize_crop", [&](jkp::Ops& o, int b) { return o.l2_normalize_crop(f16[b], 2, 1, 61, 41); });
 
+    // Wide 3x3 layers (Winograd on the GPUs), on odd and even sizes, with channel counts off the tile sizes; and
+    // residual 1x1 layers.
+    {
+      jkp::TensorPtr odd[2];
+      for (int b = 0; b < 2; ++b) odd[b] = ops[b]->crop(f16[b], 1, 2, 67, 45);
+      const jkp::Param& w1 = rp.make({40, 16, 3, 3}, 0.1f);
+      const jkp::Param& b1 = rp.make({40}, 0.2f);
+      for (const auto& in : {std::vector<jkp::TensorPtr>{f16[0], f16[1]}, std::vector<jkp::TensorPtr>{odd[0], odd[1]}}) {
+        const std::string size = " " + std::to_string(in[0]->w) + "x" + std::to_string(in[0]->h);
+        std::vector<jkp::TensorPtr> f40 = both("conv3x3 16->40" + size, [&](jkp::Ops& o, int b) {
+          return o.conv2d(in[b], w1, &b1, jkp::Act::Selu);
+        });
+        const jkp::Param& w2 = rp.make({18, 40, 3, 3}, 0.1f);
+        const jkp::Param& w3 = rp.make({18, 40, 1, 1}, 0.2f);
+        const jkp::Param& b3 = rp.make({18}, 0.2f);
+        std::vector<jkp::TensorPtr> f18 = both("conv3x3 40->18" + size, [&](jkp::Ops& o, int b) {
+          return o.conv2d(f40[b], w2, nullptr, jkp::Act::None);
+        });
+        both("conv2d_add 1x1 40->18" + size, [&](jkp::Ops& o, int b) {
+          return o.conv2d_add(f40[b], w3, &b3, f18[b], jkp::Act::Selu);
+        });
+      }
+    }
+
     // The pyramid (stored when read) and the 1x1 convolution that reads it in place.
     std::vector<jkp::TensorPtr> pyr = both("upsample_concat", [&](jkp::Ops& o, int b) {
       return o.upsample_concat({f16[b], p2[b], p4[b]}, {1, 2, 8});
@@ -220,6 +244,13 @@ int main(int argc, char** argv) {
         both("conv5x5 16->" + std::to_string(cout) + " leaky_relu",
              [&](jkp::Ops& o, int b) { return o.conv2d(f16[b], w5, nullptr, jkp::Act::LeakyRelu); });
       }
+      for (int k : {3, 5})
+        for (int cout : {1, 12, 24}) {
+          const jkp::Param& wr = rp.make({cout, 16, k, k}, 0.2f);
+          const jkp::Param& br = rp.make({cout}, 0.2f);
+          both("conv2d_reflect " + std::to_string(k) + "x" + std::to_string(k) + " 16->" + std::to_string(cout),
+               [&](jkp::Ops& o, int b) { return o.conv2d_reflect(f16[b], wr, &br, jkp::Act::LeakyRelu); });
+        }
       const jkp::Param& wl = rp.make({32, 16, 3, 3}, 0.3f);
       const jkp::Param& bl = rp.make({32}, 0.2f);
       both("conv3x3 16->32 leaky_relu", [&](jkp::Ops& o, int b) { return o.conv2d(f16[b], wl, &bl, jkp::Act::LeakyRelu); });

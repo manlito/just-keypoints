@@ -229,7 +229,7 @@ fn run(i: i32) {
 }
 
 //@kernel k_conv2d_tile
-// T output channels per thread for one pixel, KxK kernel. Weights tap-major: w[tap * cpad + oc],
+// T output channels per thread for one pixel, KxK kernel ($R = 1: reflect padding, else zeros). Weights tap-major: w[tap * cpad + oc],
 // tap = (ic * K + ky) * K + kx, cpad = cout rounded up to T, read four at a time.
 // Grid: ceil(cout / T) * h * w, pixel fastest. Each output accumulates in k_conv2d's order.
 @group(0) @binding(1) var<storage, read> x: array<real>;
@@ -262,10 +262,12 @@ fn run(i: i32) {
     let base = ic * hw;
     let wic = ic * $K * $K;
     for (var ky = 0; ky < $K; ky++) {
-      let sy = y + ky - pad;
+      var sy = y + ky - pad;
+      if ($R == 1) { sy = mirror_idx(sy, h); }
       if (sy < 0 || sy >= h) { continue; }
       for (var kx = 0; kx < $K; kx++) {
-        let sx = xo + kx - pad;
+        var sx = xo + kx - pad;
+        if ($R == 1) { sx = mirror_idx(sx, w); }
         if (sx < 0 || sx >= w) { continue; }
         let v = vec4<f32>(f32(x[base + sy * w + sx]));
         let wp = ((wic + ky * $K + kx) * blocks + ob) * $T4;
@@ -281,7 +283,7 @@ fn run(i: i32) {
 //@kernel k_conv3x3_smem
 //@entry
 // Shared-memory tiled 3x3 convolution: 64x8 spatial tile (4 pixels/thread, 32x4 workgroup),
-// T output channels per thread ($T in {4, 8, 16}), 4 input channels per tile.
+// T output channels per thread ($T in {4, 8, 12, 16}), 4 input channels per tile.
 // Precomputes per-thread tile offsets once outside the ic loop; shares middle rows across 2y/2y+1.
 // $R = 0: zero padding; $R = 1: reflect padding. Workgroup storage <= 12,864 bytes (< 16 KB).
 @group(0) @binding(1) var<storage, read> x: array<real>;
@@ -438,15 +440,148 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
   }
 }
 
+//@kernel k_conv3x3_wino_tile
+//@entry
+// Winograd F(2x2, 3x3) convolution: 2.25x fewer multiplications than k_conv3x3_smem, for wide layers.
+// A workgroup computes 32x8 pixels (16x4 blocks of 2x2) of $T output channels. Every block takes four threads,
+// one per row of its 4x4 transformed input, so a thread transforms the values it multiplies and no transformed
+// map is stored. `weight` holds the transformed weights (float): w[((ic * 16 + f) * blocks + ob) * T + t].
+// Input channels go four at a time, one per vector component.
+// $R = 0: zero padding; $R = 1: reflect padding. Workgroup storage: 8,192 + 64 * $T4 * 16 <= 12,288 bytes.
+@group(0) @binding(1) var<storage, read> x: array<real>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> bias: array<real>;
+@group(0) @binding(4) var<storage, read_write> out: array<real>;
+var<workgroup> s_buf: array<vec4<f32>, 512>;       // input: 34 x 10 pixels; output: 64 blocks x 4 rows x 2
+var<workgroup> s_w: array<vec4<f32>, 64 * $T4>;    // [f][q][ic]
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let has_bias = pi(0u);
+  let cin = pi(1u);
+  let cout = pi(2u);
+  let h = pi(3u);
+  let w = pi(4u);
+  let act = pi(5u);
+  let hw = h * w;
+  let blocks = (cout + $T - 1) / $T;
+  let ob = i32(wg.z);
+  let oc0 = ob * $T;
+  let tid = i32(li);
+  let x0 = i32(wg.x) * 32;
+  let y0 = i32(wg.y) * 8;
+  let block = tid / 4;
+  let row = tid % 4;
+  let bx = 2 * (block % 16);
+  let by = 2 * (block / 16);
+
+  // The two input pixels this thread loads per channel.
+  var l_off: array<i32, 2>;
+  var l_ok: array<bool, 2>;
+  for (var k = 0; k < 2; k++) {
+    let idx = tid + k * 256;
+    let ry = y0 + idx / 34 - 1;
+    let rx = x0 + idx % 34 - 1;
+    // Reflection reaches one pixel past the border; what lies further only feeds pixels that are not written.
+    let reach = $R;
+    let ok = idx < 340 && ry >= -reach && ry < h + reach && rx >= -reach && rx < w + reach;
+    l_ok[k] = ok;
+    l_off[k] = select(0, mirror_idx(ry, h) * w + mirror_idx(rx, w), ok);
+  }
+
+  // Row `row` of the input transform combines two rows of the 4x4 block: a + sign * b.
+  let ra = select(row, 1, row == 3);
+  let rb = select(select(2, 1, row == 2), 3, row == 3);
+  let sign = select(-1.0, 1.0, row == 1);
+  let pa = (by + ra) * 34 + bx;
+  let pb = (by + rb) * 34 + bx;
+
+  var acc: array<array<vec4<f32>, 4>, $T4>;
+  let w_total = 64 * $T4;
+  for (var ic0 = 0; ic0 < cin; ic0 += 4) {
+    let nch = min(4, cin - ic0);
+    for (var k = 0; k < 2; k++) {
+      let idx = tid + k * 256;
+      if (idx < 340) {
+        var v = vec4<f32>(0.0);
+        if (l_ok[k]) {
+          for (var ch = 0; ch < nch; ch++) { v[ch] = f32(x[(ic0 + ch) * hw + l_off[k]]); }
+        }
+        s_buf[idx] = v;
+      }
+    }
+    for (var idx = tid; idx < w_total; idx += 256) {
+      let ch = idx % 4;
+      let q = (idx / 4) % $T4;
+      let f = idx / (4 * $T4);
+      var v = vec4<f32>(0.0);
+      if (ch < nch) { v = weight[(((ic0 + ch) * 16 + f) * blocks + ob) * $T4 + q]; }
+      s_w[idx] = v;
+    }
+    workgroupBarrier();
+
+    let r0 = s_buf[pa] + sign * s_buf[pb];
+    let r1 = s_buf[pa + 1] + sign * s_buf[pb + 1];
+    let r2 = s_buf[pa + 2] + sign * s_buf[pb + 2];
+    let r3 = s_buf[pa + 3] + sign * s_buf[pb + 3];
+    let v = array<vec4<f32>, 4>(r0 - r2, r1 + r2, r2 - r1, r1 - r3);
+    for (var f = 0; f < 4; f++) {
+      let vf = v[f];
+      let wf = (row * 4 + f) * $T4;
+      for (var q = 0; q < $T4; q++) {
+        let wp = (wf + q) * 4;
+        var a = acc[q][f];
+        a = mac(a, s_w[wp], vec4<f32>(vf.x));
+        a = mac(a, s_w[wp + 1], vec4<f32>(vf.y));
+        a = mac(a, s_w[wp + 2], vec4<f32>(vf.z));
+        a = mac(a, s_w[wp + 3], vec4<f32>(vf.w));
+        acc[q][f] = a;
+      }
+    }
+    workgroupBarrier();
+  }
+
+  // Output transform: along x in each thread, along y across the four threads of a block; each of them then
+  // writes one pixel of the block.
+  let col = row % 2;
+  let px = x0 + bx + col;
+  let py = y0 + by + row / 2;
+  let pix = py * w + px;
+  let inside = px < w && py < h;
+  let sb = block * 8;
+  for (var q = 0; q < $T4; q++) {
+    s_buf[sb + row * 2] = acc[q][0] + acc[q][1] + acc[q][2];
+    s_buf[sb + row * 2 + 1] = acc[q][1] - acc[q][2] - acc[q][3];
+    workgroupBarrier();
+    if (inside) {
+      let m1 = s_buf[sb + 2 + col];
+      let m2 = s_buf[sb + 4 + col];
+      var v: vec4<f32>;
+      if (row < 2) { v = s_buf[sb + col] + m1 + m2; } else { v = m1 - m2 - s_buf[sb + 6 + col]; }
+      for (var t = 0; t < 4; t++) {
+        let oc = oc0 + q * 4 + t;
+        if (oc < cout) {
+          var b = 0.0;
+          if (has_bias != 0) { b = f32(bias[oc]); }
+          out[oc * hw + pix] = real(activate(v[t] + b, act));
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+}
+
 //@kernel k_conv1x1_smem
 //@entry
 // Shared-weight 1x1 convolution (also used for deform_sum): 512 pixels/workgroup (2 pixels/thread),
-// T output channels per thread ($T in {4, 8, 16}), 32 input channels per tile.
+// T output channels per thread ($T in {4, 8, 12, 16}), 32 input channels per tile.
+// Weights start at input channel ic_off of `weight` (one part of a pyramid). With has_add, `add` (same shape
+// as out) is added before the activation: a residual connection.
 // Workgroup storage: 32 * $T4 * 16 <= 2,048 bytes.
 @group(0) @binding(1) var<storage, read> x: array<real>;
 @group(0) @binding(2) var<storage, read> weight: array<vec4<real>>;
 @group(0) @binding(3) var<storage, read> bias: array<real>;
 @group(0) @binding(4) var<storage, read_write> out: array<$O>;
+@group(0) @binding(5) var<storage, read> add: array<real>;
 var<workgroup> s_w: array<vec4<f32>, 32 * $T4>;
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
@@ -455,6 +590,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
   let cout = pi(2u);
   let hw = pi(3u);
   let act = pi(4u);
+  let ic_off = pi(5u);
+  let has_add = pi(6u);
   let blocks = (cout + $T - 1) / $T;
   let ob = i32(wg.y);
   let oc0 = ob * $T;
@@ -478,7 +615,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
       let q = idx % $T4;
       let ic = ic0 + ch;
       if (ic < cin) {
-        s_w[idx] = vec4<f32>(weight[(ic * blocks + ob) * $T4 + q]);
+        s_w[idx] = vec4<f32>(weight[((ic_off + ic) * blocks + ob) * $T4 + q]);
       }
     }
     workgroupBarrier();
@@ -510,12 +647,22 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
 
   if (p0 < hw) {
     for (var t = 0; t < $T; t++) {
-      if (oc0 + t < cout) { out[(oc0 + t) * hw + p0] = $O(activate(acc0[t / 4][t % 4], act)); }
+      if (oc0 + t < cout) {
+        let at = (oc0 + t) * hw + p0;
+        var v = acc0[t / 4][t % 4];
+        if (has_add != 0) { v += f32(add[at]); }
+        out[at] = $O(activate(v, act));
+      }
     }
   }
   if (p1 < hw) {
     for (var t = 0; t < $T; t++) {
-      if (oc0 + t < cout) { out[(oc0 + t) * hw + p1] = $O(activate(acc1[t / 4][t % 4], act)); }
+      if (oc0 + t < cout) {
+        let at = (oc0 + t) * hw + p1;
+        var v = acc1[t / 4][t % 4];
+        if (has_add != 0) { v += f32(add[at]); }
+        out[at] = $O(activate(v, act));
+      }
     }
   }
 }
@@ -838,6 +985,68 @@ fn run(i: i32) {
   }
   for (var t = 0; t < $T; t++) {
     if (oc0 + t < cout) { out[(oc0 + t) * hw + pix] = $O(activate(acc[t / 4][t % 4], act)); }
+  }
+}
+
+//@kernel k_conv1x1_pyramid_fuse
+//@entry
+// 1x1 convolution on a pyramid whose first part has the full resolution (<= 64 channels). Parts 1..3 were
+// already convolved at their own resolution to `cout` channels without bias (q1..q3, k_conv1x1_smem), which
+// is far less work: here they are only upsampled and added. 64x8 pixels per workgroup, 2 per thread.
+// p1..p3 of the pyramid are those convolved maps. Workgroup storage: 64 * $T4 * 16 <= 4,096 bytes.
+//@use pyramid
+@group(0) @binding(5) var<storage, read> weight: array<vec4<real>>;
+@group(0) @binding(6) var<storage, read> bias: array<real>;
+@group(0) @binding(7) var<storage, read_write> out: array<$O>;
+var<workgroup> s_w: array<vec4<f32>, 64 * $T4>;
+@compute @workgroup_size(32, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let has_bias = pi(28u);
+  let cout = pi(29u);
+  let act = pi(30u);
+  let H = pa_H();
+  let W = pa_W();
+  let hw = H * W;
+  let blocks = (cout + $T - 1) / $T;
+  let ob = i32(wg.z);
+  let oc0 = ob * $T;
+  let tx = i32(lid.x);
+  let ty = i32(lid.y);
+  let tid = ty * 32 + tx;
+  let c0 = pa_c(0);
+
+  let w_total = c0 * $T4;
+  for (var idx = tid; idx < w_total; idx += 256) {
+    s_w[idx] = vec4<f32>(weight[((idx / $T4) * blocks + ob) * $T4 + idx % $T4]);
+  }
+  workgroupBarrier();
+
+  let Y = i32(wg.y) * 8 + ty;
+  if (Y >= H) { return; }
+  for (var side = 0; side < 2; side++) {
+    let X = i32(wg.x) * 64 + tx + side * 32;
+    if (X >= W) { return; }
+    let pix = Y * W + X;
+    var acc = array<vec4<f32>, $T4>();
+    for (var ch = 0; ch < c0; ch++) {
+      let v = vec4<f32>(f32(p0[ch * hw + pix]));
+      for (var q = 0; q < $T4; q++) { acc[q] = mac(acc[q], s_w[ch * $T4 + q], v); }
+    }
+    for (var p = 1; p < 4; p++) {
+      if (pa_c(p) == 0) { continue; }
+      let taps = part_taps(p, X, Y);
+      for (var t = 0; t < $T; t++) {
+        if (oc0 + t < cout) { acc[t / 4][t % 4] += part_value(p, oc0 + t, taps); }
+      }
+    }
+    for (var t = 0; t < $T; t++) {
+      let oc = oc0 + t;
+      if (oc < cout) {
+        var v = acc[t / 4][t % 4];
+        if (has_bias != 0) { v += f32(bias[oc]); }
+        out[oc * hw + pix] = $O(activate(v, act));
+      }
+    }
   }
 }
 
@@ -2926,7 +3135,7 @@ fn run(i: i32) {
 //@kernel k_conv3x3_s2_smem
 //@entry
 // Shared-memory tiled stride-2 3x3 convolution: 16x16 output tile (16x16 workgroup),
-// 2 input channels per tile, T output channels per thread ($T in {4, 8, 16}).
+// 2 input channels per tile, T output channels per thread ($T in {4, 8, 12, 16}).
 // Workgroup storage: 2*33*33*4 + 18*4*16 = 9,864 bytes (< 16 KB).
 @group(0) @binding(1) var<storage, read> x: array<real>;
 @group(0) @binding(2) var<storage, read> weight: array<vec4<real>>;

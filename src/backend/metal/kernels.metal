@@ -508,6 +508,121 @@ kernel void k_conv3x3_smem4(device const real* x [[buffer(0)]], constant real4* 
 JKP_CONV3X3_SMEM4("k_conv3x3_smem4_t8", 8, false)
 JKP_CONV3X3_SMEM4("k_conv3x3_smem4_r_t8", 8, true)
 
+// Winograd F(2x2, 3x3) convolution: 2.25x fewer multiplications than the direct kernels, for wide layers.
+// A threadgroup (256 threads) computes 32x8 pixels (16x4 blocks of 2x2) of T output channels. Every block takes
+// four threads, one per row of its 4x4 transformed input, so a thread transforms the values it multiplies and no
+// transformed map is stored. weight: w[((ic * 16 + f) * blocks + ob) * T + t] (core/winograd.h).
+// Input channels go four at a time, one per vector component.
+template <int T, bool Reflect>
+kernel void k_conv3x3_wino(device const real* x [[buffer(0)]], constant packed_float4* weight [[buffer(1)]],
+                           constant real* bias [[buffer(2)]], constant int& has_bias [[buffer(3)]],
+                           constant int& cin [[buffer(4)]], constant int& cout [[buffer(5)]],
+                           constant int& h [[buffer(6)]], constant int& w [[buffer(7)]],
+                           constant int& act [[buffer(8)]], device real* out [[buffer(9)]],
+                           uint3 tg_id [[threadgroup_position_in_grid]],
+                           uint li [[thread_index_in_threadgroup]]) {
+  constexpr int kT4 = T / 4, kInW = 34, kIn = 34 * 10, kReach = Reflect ? 1 : 0;
+  threadgroup float4 s_buf[512];           // input: 34 x 10 pixels; output: 64 blocks x 4 rows x 2
+  threadgroup float4 s_w[16][kT4][4];      // [f][q][ic]
+  const int tid = int(li), block = tid / 4, row = tid % 4;
+  const int ob = int(tg_id.z), oc0 = ob * T, blocks = (cout + T - 1) / T;
+  const int x0 = int(tg_id.x) * 32, y0 = int(tg_id.y) * 8;
+  const int bx = 2 * (block % 16), by = 2 * (block / 16);
+  const size_t hw = size_t(h) * w;
+
+  // The two input pixels this thread loads per channel. Reflection reaches one pixel past the border; what lies
+  // further only feeds pixels that are not written.
+  int l_off[2];
+  bool l_ok[2];
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int idx = tid + k * 256;
+    int ry = y0 + idx / kInW - 1, rx = x0 + idx % kInW - 1;
+    l_ok[k] = idx < kIn && ry >= -kReach && ry < h + kReach && rx >= -kReach && rx < w + kReach;
+    if (ry < 0) ry = -ry;
+    if (ry >= h) ry = 2 * (h - 1) - ry;
+    if (rx < 0) rx = -rx;
+    if (rx >= w) rx = 2 * (w - 1) - rx;
+    l_off[k] = l_ok[k] ? ry * w + rx : 0;
+  }
+
+  // Row `row` of the input transform combines two rows of the 4x4 block: a + sign * b.
+  const int ra = row == 3 ? 1 : row, rb = row == 3 ? 3 : (row == 2 ? 1 : 2);
+  const float sign = row == 1 ? 1.0f : -1.0f;
+  threadgroup const float4* pa = s_buf + (by + ra) * kInW + bx;
+  threadgroup const float4* pb = s_buf + (by + rb) * kInW + bx;
+
+  float4 acc[4][kT4];
+#pragma unroll
+  for (int f = 0; f < 4; ++f)
+#pragma unroll
+    for (int q = 0; q < kT4; ++q) acc[f][q] = float4(0.0f);
+
+  for (int ic0 = 0; ic0 < cin; ic0 += 4) {
+    const int nch = min(4, cin - ic0);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int idx = tid + k * 256;
+      if (idx >= kIn) continue;
+      float4 v = float4(0.0f);
+      if (l_ok[k])
+#pragma unroll
+        for (int ch = 0; ch < 4; ++ch)
+          if (ch < nch) v[ch] = float(x[size_t(ic0 + ch) * hw + l_off[k]]);
+      s_buf[idx] = v;
+    }
+    for (int idx = tid; idx < 64 * kT4; idx += 256) {
+      const int ch = idx % 4, q = (idx / 4) % kT4, f = idx / (4 * kT4);
+      s_w[f][q][ch] = ch < nch ? float4(weight[((size_t(ic0 + ch) * 16 + f) * blocks + ob) * kT4 + q]) : float4(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 r0 = pa[0] + sign * pb[0], r1 = pa[1] + sign * pb[1];
+    const float4 r2 = pa[2] + sign * pb[2], r3 = pa[3] + sign * pb[3];
+    const float4 v[4] = {r0 - r2, r1 + r2, r2 - r1, r1 - r3};
+#pragma unroll
+    for (int f = 0; f < 4; ++f)
+#pragma unroll
+      for (int q = 0; q < kT4; ++q) {
+        threadgroup const float4* wp = s_w[row * 4 + f][q];
+        JKP_MAC(acc[f][q], wp[0], v[f].x);
+        JKP_MAC(acc[f][q], wp[1], v[f].y);
+        JKP_MAC(acc[f][q], wp[2], v[f].z);
+        JKP_MAC(acc[f][q], wp[3], v[f].w);
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Output transform: along x in each thread, along y across the four threads of a block; each of them then
+  // writes one pixel of the block.
+  const int col = row % 2, px = x0 + bx + col, py = y0 + by + row / 2;
+  const bool inside = px < w && py < h;
+  const size_t pix = size_t(py) * w + px;
+  threadgroup float4* sb = s_buf + block * 8;
+#pragma unroll
+  for (int q = 0; q < kT4; ++q) {
+    sb[row * 2] = acc[0][q] + acc[1][q] + acc[2][q];
+    sb[row * 2 + 1] = acc[1][q] - acc[2][q] - acc[3][q];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (inside) {
+      const float4 m1 = sb[2 + col], m2 = sb[4 + col];
+      const float4 v = row < 2 ? sb[col] + m1 + m2 : m1 - m2 - sb[6 + col];
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int oc = oc0 + q * 4 + t;
+        if (oc < cout) out[size_t(oc) * hw + pix] = real(activate(v[t] + (has_bias ? float(bias[oc]) : 0.0f), act));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+#define JKP_CONV3X3_WINO(NAME, T, REFLECT)                                                                   \
+  template [[host_name(NAME)]] kernel void k_conv3x3_wino<T, REFLECT>(                                      \
+      device const real*, constant packed_float4*, constant real*, constant int&, constant int&,            \
+      constant int&, constant int&, constant int&, constant int&, device real*, uint3, uint);
+JKP_CONV3X3_WINO("k_conv3x3_wino_t16", 16, false)
+JKP_CONV3X3_WINO("k_conv3x3_wino_r_t16", 16, true)
+
 // 2D threadgroup-memory tiled 5x5 convolution (zero-pad or reflect-pad, for RaCo ranker output).
 // Threadgroup: (32, 4) = 128 threads; spatial tile: 64x8 (4 pixels/thread).
 template <int T, bool Reflect>
@@ -1033,7 +1148,8 @@ kernel void k_conv1x1_sgemm(device const real* x [[buffer(0)]], constant real* w
                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
   constexpr int kBK = 16, kMTiles = BM / 8;
-  threadgroup alignas(16) real s_b[kBK][128];  // 4,096 B (FP16), 8,192 B (FP32)
+  threadgroup vec<real, 4> s_b4[kBK][32];  // 4,096 B (FP16), 8,192 B (FP32); vectors, for their alignment
+  threadgroup real(*s_b)[128] = reinterpret_cast<threadgroup real(*)[128]>(&s_b4[0][0]);
   threadgroup real s_a[BM][kBK];    // 512 - 1,024 B
   threadgroup float s_c[4][8][32];  // 4,096 B
 
@@ -1057,7 +1173,7 @@ kernel void k_conv1x1_sgemm(device const real* x [[buffer(0)]], constant real* w
         const int n4 = idx4 & 31, k = idx4 >> 5;
         vec<real, 4> v = vec<real, 4>(0.0f);
         if (k < k_cnt) v = vec<real, 4>(reinterpret_cast<device const real4*>(x + size_t(k0 + k) * hw + pix0 + n4 * 4)[0]);
-        *reinterpret_cast<threadgroup vec<real, 4>*>(&s_b[k][n4 * 4]) = v;
+        s_b4[k][n4] = v;
       }
     } else {
       for (int idx = int(tid); idx < kBK * 128; idx += 128) {

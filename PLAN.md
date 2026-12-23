@@ -637,7 +637,8 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
   runtime library. The `Ops` interface did not need to change.
 - Kernels keep the float32 operation order of the CPU backend and are compiled with `--fmad=false`, so the
   two backends differ only through `exp()` (SELU, sigmoid, soft-argmax). That is what makes the keypoint
-  sets identical; keep it when optimizing (M5), or accept and measure the difference there.
+  sets identical; keep it when optimizing (M5), or accept and measure the difference there. (Since the 2026-12
+  speedups the convolutions fuse; see those notes.)
 - Selection runs on the device: block-wise ordered compaction for threshold mode; radix select on the
   float bits, then a rank sort of the kept keypoints, for top-k and for the cap. Ties resolve in raster
   order as on the CPU. Read back per image: N keypoints, N descriptors and a few counters.
@@ -795,7 +796,7 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 
 - **Fused multiply-add.** Until then no backend but WebGPU fused, so that CPU, CUDA and Metal agreed almost bit for
   bit. That cost up to half the arithmetic rate, and the reference is PyTorch, which fuses. Now the CPU kernels and
-  Metal's convolutions fuse in FP32 as well; CUDA FP32 still does not (`--fmad=false`). Errors against the reference
+  Metal's convolutions fuse in FP32 as well; CUDA FP32 followed later (next section). Errors against the reference
   forward pass did not change; the backends differ from each other by a few roundings more. The XFeat test's
   FP32 bound is 3e-5 (relative, was 1e-5) and 0.05 % unpaired keypoints, for every backend.
 - **CPU.** One source of vector kernels (`cpu_kernels.inl`) is compiled per instruction set: AVX-512 and AVX2 (chosen at
@@ -826,7 +827,32 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - **Tried and dropped:** Winograd on Metal and WebGPU. One threadgroup load feeds one multiply-add there, where the direct
   kernels share it among four pixels; on the M5 Pro it was up to 26 % slower (XFeat, Metal FP16, 1080p), and gained only
   0.3 ms for XFeat on WebGPU at 640x480.
-- **Not checked:** CUDA against the new CPU backend (no NVIDIA GPU at hand), and the MSVC build of the CPU kernels.
+- **Not checked:** the MSVC build of the CPU kernels. (CUDA against the new CPU backend: checked, next section.)
+
+## Notes on the 2026-12 CUDA speedups
+
+Measured on an NVIDIA L4 (`sm_89`, CUDA 13.2). It runs into its 72 W limit and drops from 2040 to about 1300 MHz, so
+fewer multiplications and less memory traffic pay off, and tuning single instructions hardly does.
+
+- **Fused multiply-add** in the FP32 convolutions, by calling `fmaf` in `mac()`; the rest of the file keeps
+  `--fmad=false`.
+- **Deferred layers.** `conv2d` does not run small full-resolution convolutions at once. Two 3x3 layers in a row, with
+  their residual, then run as one kernel (`k_conv3x3_pair`; FP32, or no tensor cores), and the pyramid's first part
+  (1x1, 16 -> 32) is computed by its readers. With tensor cores the pair is slower than two `mma.sync` kernels.
+- **Winograd F(2x2, 3x3)** for FP32 3x3 layers with 32 channels or more on both sides and at least 1024 pixels
+  (`k_conv3x3_wino`). The first version, with 4 input channels per step and the weights loaded after the pixels, was
+  slower than the direct kernel at full resolution: it waited for memory. Loading both together, 8 channels at a time,
+  made it 1.2-1.6 times faster than the direct one. It takes 43 KB of shared memory per block.
+- **RaCo's 128 -> 64 convolution of the pyramid.** For the parts upsampled 8 and 32 times, the convolution is split into
+  its 9 taps, computed at the part's own resolution, and upsampled last. With Winograd for the other two parts, this
+  layer went from 33 to 20 ms at 1080p.
+- **Accuracy.** 18 of 18 tests pass, golden files included. On 13 images, old and new builds against the CPU backend:
+  the same FP32 keypoint sets for ALIKED and XFeat, one keypoint of difference in one image for RaCo (both builds), and
+  errors of the same size.
+- **Speed**, ms at 640x480 / 1920x1080, top-k 1000: tables in `docs/accuracy-and-speed.md`. Peak GPU memory of ALIKED
+  FP32 at 1080p went from 1320 to 904 MiB, RaCo from 2368 to 2192 MiB.
+- **Not checked:** speed on other GPUs (the kernels compile for `sm_75`, `sm_80` and `sm_120`), CUDA 12 and Windows builds,
+  and the original PyTorch models on whole images (only the golden files, which come from them).
 
 ## Open questions (decide during implementation)
 

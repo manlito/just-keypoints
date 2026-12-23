@@ -49,6 +49,16 @@ On an RTX 4090 (CUDA 13.2, `sm_89`):
 | 1024x768 | 2.5 | 1.4 |
 | 1920x1080 | 5.4 | 2.8 |
 
+The RTX 2070 and RTX 4090 times on this page, for all models, are from before the latest CUDA speedups. Those were
+measured on an NVIDIA L4 (a 72 W server GPU, CUDA 13.2, `sm_89`), old and new builds alternated:
+
+| Size | FP32 before | FP32 now | FP16 before | FP16 now |
+|---|---|---|---|---|
+| 640x480 | 3.2 | 2.4 | 1.7 | 1.7 |
+| 1241x376 | 4.7 | 3.3 | 2.5 | 2.2 |
+| 1024x768 | 6.9 | 4.9 | 3.4 | 3.1 |
+| 1920x1080 | 17.6 | 12.8 | 8.2 | 7.5 |
+
 WebGPU, natively through Dawn on the same M5 Pro (Metal) and RTX 2070 Max-Q laptop (Vulkan):
 
 | Size | M5 Metal FP32 | M5 WebGPU FP32 | M5 WebGPU FP16 | RTX 2070 WebGPU FP32 | RTX 2070 WebGPU FP16 |
@@ -104,6 +114,15 @@ On an RTX 4090 (CUDA 13.2, `sm_89`):
 | 1024x768 | 1.4 | 0.7 |
 | 1920x1080 | 2.4 | 1.4 |
 
+On an NVIDIA L4 (CUDA 13.2, `sm_89`), before and after the latest CUDA speedups; FP16 did not change:
+
+| Size | FP32 before | FP32 now | FP16 |
+|---|---|---|---|
+| 640x480 | 1.5 | 1.2 | 0.7 |
+| 1241x376 | 1.8 | 1.3 | 0.9 |
+| 1024x768 | 2.5 | 2.0 | 1.2 |
+| 1920x1080 | 6.0 | 4.6 | 2.7 |
+
 Shared-memory tiled 3x3 convolutions, Apple Silicon `simdgroup_matrix` kernels on Metal, Turing+ PTX Tensor Core
 `mma.sync` kernels in CUDA FP16 (with coalesced shared-memory epilogues), fused residual 1x1 convolutions, direct
 lazy-pyramid 3x3 convolutions, coalesced CHW32 SDDH pyramid sampling, single-pass 2D max-pooling and device-side radix
@@ -122,5 +141,14 @@ concatenation):
 | 1920x1080 | 453.9 | 151.0 | 159.6 | 3564.1 | 293.9 | 200.0 | 27.6 |
 
 RaCo's time goes mostly into the 3x3 convolutions of its covariance head, so it depends on fused multiply-adds. The
-CPU, Metal and WebGPU backends use them; CUDA FP32 (`--fmad=false`) does not, which is why WebGPU is faster than CUDA
-on the RTX 2070. On the CPU, wide 3x3 convolutions use the Winograd algorithm.
+RTX 2070 and RTX 4090 columns are from before the CUDA backend used them, which is why WebGPU is faster than CUDA on
+the RTX 2070 there. On the CPU and on CUDA, wide 3x3 convolutions use the Winograd algorithm.
+
+On an NVIDIA L4 (CUDA 13.2, `sm_89`), before and after the latest CUDA speedups:
+
+| Size | FP32 before | FP32 now |
+|---|---|---|
+| 640x480 | 15.5 | 9.6 |
+| 1241x376 | 26.4 | 15.0 |
+| 1024x768 | 43.3 | 25.1 |
+| 1920x1080 | 115.7 | 67.3 |

@@ -6,7 +6,8 @@ documentation theme). `_extra/` is copied into the site as it is: the live demo 
 WebAssembly module from `lib/`, which `conf.py` copies in from a browser build of the library.
 
 Rule for every page: what visitors read carries no references to the project's notes (PLAN.md, milestones,
-commit hashes) and no links to the repository, which is private.
+commit hashes) and no links to the repository, which is private. Speed is given per GPU, compared with the original
+models or the CPU backend, never with older builds of this library (those comparisons go to the notes).
 
 ```bash
 uv venv --python 3.12 docs/.venv && uv pip install --python docs/.venv/bin/python -r docs/requirements.txt

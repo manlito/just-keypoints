@@ -17,19 +17,17 @@ Documentation: <https://just-keypoints.pages.dev> ([live demo](https://just-keyp
 Status: the CPU reference backend and the CUDA, Metal and WebGPU backends work and match the original ALIKED.
 WebGPU runs natively (Dawn) and in the browser (WebAssembly).
 
-Milliseconds per image with 1000 keypoints (image in host memory to keypoints and descriptors in host memory):
+Milliseconds per image with 1000 keypoints (image in host memory to keypoints and descriptors in host memory), and in
+parentheses how many times faster that is than the original ALIKED in PyTorch on the same GPU:
 
-| Size | Metal FP32 | Metal FP16 | PyTorch MPS | CUDA FP32 | CUDA FP16 | PyTorch CUDA |
-|---|---|---|---|---|---|---|
-| 640x480 | 5.0 | 4.1 | 13.1 | 10.5 | 6.4 | 15.6 |
-| 1024x768 | 8.8 | 6.6 | 28.9 | 14.9 | 12.3 | 31.8 |
-| 1920x1080 | 19.5 | 14.3 | 74.8 | 34.2 | 28.4 | 77.3 |
+| Size | M5 Pro, Metal FP32 | M5 Pro, Metal FP16 | RTX 2070 Max-Q, CUDA FP32 | RTX 2070 Max-Q, CUDA FP16 |
+|---|---|---|---|---|
+| 640x480 | 5.0 (2.6x) | 4.1 (3.2x) | 10.5 (1.5x) | 6.4 (2.4x) |
+| 1024x768 | 8.8 (3.3x) | 6.6 (4.4x) | 14.9 (2.1x) | 12.3 (2.6x) |
+| 1920x1080 | 19.5 (3.8x) | 14.3 (5.2x) | 34.2 (2.3x) | 28.4 (2.7x) |
 
-Metal and MPS on an M5 Pro, CUDA on an RTX 2070 Max-Q laptop; PyTorch runs the original ALIKED. On an RTX 4090
-(CUDA 13.2, `sm_89`): 1.7 / 2.5 / 5.4 ms in FP32, 1.0 / 1.4 / 2.8 ms in FP16. Details in [PLAN.md](PLAN.md), M5.
-WebGPU (native, Dawn): on the M5 Pro (Metal) 6.3 / 10.3 / 22.9 ms in FP32, 5.9 / 9.2 / 20.5 ms in FP16
-(in Chrome about 12 ms at 640x480); on the RTX 2070 Max-Q (Vulkan) 12.6 / 18.4 / 42.2 ms in FP32,
-11.3 / 16.4 / 37.9 ms in FP16. The CPU backend: 11.3 / 24.9 / 60.4 ms on the M5 Pro.
+An RTX 4090 takes 1.7 / 2.5 / 5.4 ms in FP32 and 1.0 / 1.4 / 2.8 ms in FP16. The CPU, WebGPU, the other models and
+the NVIDIA L4 are in [Accuracy and speed](https://just-keypoints.pages.dev/accuracy-and-speed).
 
 ## Build
 

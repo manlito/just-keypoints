@@ -625,6 +625,19 @@ class MetalOps : public Ops {
     return conv2d_impl(xp, weight, bias, act, false);
   }
 
+  // Fused where the 1x1 kernels of large maps run; the separate operations otherwise.
+  TensorPtr conv2d_add(const TensorPtr& xp, const Param& weight, const Param* bias, const TensorPtr& residual,
+                       Act act) override {
+    const MetalTensor &x = dev(xp), &r = dev(residual);
+    const int cout = weight.shape[0], hw = x.h * x.w;
+    const bool small_sgemm = ctx_->has_sgemm() && cout >= 16 && x.c >= 16 && hw < 4096;
+    if (weight.shape[2] != 1 || x.pyramid || hw < 512 || small_sgemm)
+      return Ops::conv2d_add(xp, weight, bias, residual, act);
+    if (r.c != cout || r.h != x.h || r.w != x.w) throw std::runtime_error("conv2d_add: shape mismatch");
+    real_only(r);
+    return conv2d_impl(xp, weight, bias, act, false, &r);
+  }
+
   TensorPtr conv2d_reflect(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
     const int k = weight.shape[2], p = k / 2;
     if (p >= xp->h || p >= xp->w) throw std::runtime_error("conv2d_reflect: padding does not fit the tensor");
@@ -632,7 +645,8 @@ class MetalOps : public Ops {
     return Ops::conv2d_reflect(xp, weight, bias, act);
   }
 
-  TensorPtr conv2d_impl(const TensorPtr& xp, const Param& weight, const Param* bias, Act act, bool reflect) {
+  TensorPtr conv2d_impl(const TensorPtr& xp, const Param& weight, const Param* bias, Act act, bool reflect,
+                        const MetalTensor* add = nullptr) {
     const MetalTensor& x = dev(xp);
     const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2];
     if (cin != x.c || weight.shape[3] != k || k % 2 == 0) throw std::runtime_error("conv2d: shape mismatch");
@@ -667,7 +681,7 @@ class MetalOps : public Ops {
           const View wp = {w_all.buffer, w_all.offset + static_cast<size_t>(base) * ch_bytes};
           MTLSize pgrid = MTLSizeMake((phw + 511) / 512, blocks, 1);
           ctx_->run_groups(kpart.c_str(), pgrid, MTLSizeMake(256, 1, 1), pt.d(), wp, b, 0, pt.c, cout, phw, kActNone,
-                           qbuf[i - 1]->view());
+                           qbuf[i - 1]->view(), pt.d(), 0);
           base += pt.c;
         }
         auto qview = [&](size_t idx) { return qbuf[idx] ? qbuf[idx]->view() : qbuf[0]->view(); };
@@ -687,7 +701,7 @@ class MetalOps : public Ops {
     } else if (k == 3) {
       const View xv = x.d();  // materialize pyramid before tagging
       ctx_->tag(format("conv3x3%s %3d->%-3d %4dx%-4d", reflect ? "_r" : "", cin, cout, x.w, x.h));
-      if (ctx_->fp16() && ctx_->has_sgemm() && !f32_out && cout >= 16 && cin >= 16 && hw >= 256) {
+      if (ctx_->has_sgemm() && !f32_out && cout >= 16 && cin >= 16 && hw >= 256) {
         const View w16 = ctx_->param_tiled(weight, 16);
         if (cout < 32 && x.h >= 8) {
           MTLSize grid = MTLSizeMake((x.w + 31) / 32, (x.h + 7) / 8, (cout + 15) / 16);
@@ -723,7 +737,7 @@ class MetalOps : public Ops {
                   cin, cout, x.h, x.w, act_id(act), out->d());
       }
     } else if (k == 1) {
-      if (ctx_->fp16() && ctx_->has_sgemm() && cout >= 16 && cin >= 16 && hw >= 512) {
+      if (ctx_->has_sgemm() && cout >= 16 && cin >= 16 && hw >= 512) {
         const int bm = (f32_out || cout >= 32) ? 32 : 16;
         const View w16 = ctx_->param_tiled(weight, 16);
         if (!f32_out && hw < 4096) {
@@ -733,7 +747,8 @@ class MetalOps : public Ops {
         } else {
           MTLSize grid = MTLSizeMake((hw + 127) / 128, (cout + bm - 1) / bm, 1);
           ctx_->run_groups(format("k_conv1x1_sgemm_m%d%s", bm, f32_out ? "_f32" : "").c_str(), grid,
-                           MTLSizeMake(128, 1, 1), x.d(), w16, b, bias ? 1 : 0, cin, cout, hw, act_id(act), out->d());
+                           MTLSizeMake(128, 1, 1), x.d(), w16, b, bias ? 1 : 0, cin, cout, hw, act_id(act), out->d(),
+                           add ? add->d() : x.d(), add ? 1 : 0);
         }
         return out;
       }
@@ -742,7 +757,8 @@ class MetalOps : public Ops {
       if (hw >= 512) {
         MTLSize grid = MTLSizeMake((hw + 511) / 512, (cout + t_smem - 1) / t_smem, 1);
         ctx_->run_groups(format("k_conv1x1_smem_t%d%s", t_smem, f32_out ? "_f32" : "").c_str(), grid,
-                         MTLSizeMake(256, 1, 1), x.d(), w, b, bias ? 1 : 0, cin, cout, hw, act_id(act), out->d());
+                         MTLSizeMake(256, 1, 1), x.d(), w, b, bias ? 1 : 0, cin, cout, hw, act_id(act), out->d(),
+                         add ? add->d() : x.d(), add ? 1 : 0);
       } else {
         const int tf = f32_out ? 4 : tile(cout);
         const long long threads = static_cast<long long>((cout + tf - 1) / tf) * hw;
@@ -781,7 +797,7 @@ class MetalOps : public Ops {
     Buffer<uint8_t> col(ctx_, static_cast<size_t>(count(static_cast<long long>(cin) * 9 * hw)) * elem());
     ctx_->run("k_deform_sample", 9LL * hw, x.d(), dev(offset).d(), cin, h, w, max_offset, col.view());
     MetalPtr out = make(cout, h, w);
-    if (ctx_->fp16() && ctx_->has_sgemm() && cout >= 16 && hw >= 256) {
+    if (ctx_->has_sgemm() && cout >= 16 && hw >= 256) {
       if (hw < 4096) {
         const int bm = 16;
         MTLSize grid = MTLSizeMake((hw + 63) / 64, (cout + bm - 1) / bm, 1);
@@ -791,7 +807,8 @@ class MetalOps : public Ops {
         const int bm = cout >= 32 ? 32 : 16;
         MTLSize grid = MTLSizeMake((hw + 127) / 128, (cout + bm - 1) / bm, 1);
         ctx_->run_groups(format("k_conv1x1_sgemm_m%d", bm).c_str(), grid, MTLSizeMake(128, 1, 1), col.view(),
-                         ctx_->param_tiled(weight, 16), ctx_->param(bias), 1, cin * 9, cout, hw, act_id(act), out->d());
+                         ctx_->param_tiled(weight, 16), ctx_->param(bias), 1, cin * 9, cout, hw, act_id(act), out->d(),
+                         col.view(), 0);
       }
       return out;
     }
@@ -799,7 +816,8 @@ class MetalOps : public Ops {
     if (hw >= 512) {
       MTLSize grid = MTLSizeMake((hw + 511) / 512, (cout + t - 1) / t, 1);
       ctx_->run_groups(format("k_conv1x1_smem_t%d", t).c_str(), grid, MTLSizeMake(256, 1, 1), col.view(),
-                       ctx_->param_tiled(weight, t), ctx_->param(bias), 1, cin * 9, cout, hw, act_id(act), out->d());
+                       ctx_->param_tiled(weight, t), ctx_->param(bias), 1, cin * 9, cout, hw, act_id(act), out->d(),
+                       col.view(), 0);
     } else {
       const int tf = tile(cout);
       ctx_->run(format("k_deform_sum_t%d", tf).c_str(), static_cast<long long>((cout + tf - 1) / tf) * hw, col.view(),
@@ -1093,7 +1111,7 @@ class MetalOps : public Ops {
     MetalPtr out = make(cout, oh, ow);
     ctx_->tag(format("conv3x3/2 %3d->%-3d %4dx%-4d", cin, cout, x.w, x.h));
     const View b = ctx_->param(bias ? *bias : weight);
-    if (ctx_->fp16() && ctx_->has_sgemm() && cout >= 16 && cin >= 8 && oh * ow >= 256) {
+    if (ctx_->has_sgemm() && cout >= 16 && cin >= 8 && oh * ow >= 256) {
       const int bm = cout >= 32 ? 32 : 16;
       MTLSize grid = MTLSizeMake((ow + 15) / 16, (oh + 3) / 4, (cout + bm - 1) / bm);
       ctx_->run_groups(format("k_conv3x3_s2_sgemm_m%d", bm).c_str(), grid, MTLSizeMake(128, 1, 1), x.d(),

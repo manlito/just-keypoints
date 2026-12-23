@@ -14,7 +14,7 @@
 #include <cstdlib>
 #include <string>
 
-#if defined(_M_X64) && !defined(__clang__)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
 #include <intrin.h>
 #endif
 
@@ -22,7 +22,7 @@ namespace jkp {
 namespace {
 
 bool machine_has(bool avx512) {
-#if defined(_M_X64) && !defined(__clang__)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
   int r[4];
   __cpuid(r, 0);
   if (r[0] < 7) return false;

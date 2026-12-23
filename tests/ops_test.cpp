@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
     both("l2_normalize", [&](jkp::Ops& o, int b) { return o.l2_normalize(f16[b]); });
     both("l2_normalize_crop", [&](jkp::Ops& o, int b) { return o.l2_normalize_crop(f16[b], 2, 1, 61, 41); });
 
-    // Wide 3x3 layers (Winograd on the GPUs), on odd and even sizes, with channel counts off the tile sizes; and
+    // Wide 3x3 layers (Winograd on the CPU), on odd and even sizes, with channel counts off the tile sizes; and
     // residual 1x1 layers.
     {
       jkp::TensorPtr odd[2];

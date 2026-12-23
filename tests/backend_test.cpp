@@ -224,11 +224,12 @@ int run_xfeat(const jkp::Weights& weights, const std::string& backend) {
     const int before = g_failed;
     std::printf("%s (%dx%d): %d keypoints (cpu), %d (gpu)\n", c.name, c.w, c.h, r[0].out.n, r[1].out.n);
     double worst = 0;
-    // WGSL cannot turn off contraction into fused multiply-add, so WebGPU differs about three times as much
-    // as Metal in FP32 (PLAN.md, notes from R6). A flat image normalizes to zeros: stages that are all
-    // (nearly) zero compare absolute.
+    // The backends fuse multiply-adds differently (CUDA not at all, WebGPU as its compiler likes) and the CPU's
+    // Winograd and Metal's matrix kernels sum in another order, so FP32 differs by a few roundings per layer
+    // (PLAN.md, notes on the 2026-12 speedups). A flat image normalizes to zeros: stages that are all (nearly)
+    // zero compare absolute.
     const bool webgpu = backend.rfind("webgpu", 0) == 0;
-    const double tol = fp16 ? 3e-2 : webgpu ? 1e-4 : 1e-5;
+    const double tol = fp16 ? 3e-2 : webgpu ? 1e-4 : 3e-5;
     for (const auto& stage : r[0].stages) {
       double top = 0;
       for (float v : stage.second) top = std::fmax(top, std::fabs(v));
@@ -266,7 +267,7 @@ int run_xfeat(const jkp::Weights& weights, const std::string& backend) {
       auto it = in_cpu.find({g.xy[2 * j], g.xy[2 * j + 1]});
       extra += it == in_cpu.end() && (!cut || j < g.n - tail);
     }
-    const int allowed = fp16 ? a.n / 25 : webgpu ? a.n / 2000 : 0;  // FP16: 2 % each way
+    const int allowed = fp16 ? a.n / 25 : a.n / 2000;  // FP16: 2 % each way
     if (misplaced + extra > allowed) {
       std::printf("    %-12s FAIL (%d unpaired of %d, %d and %d extra not at the cut)\n", "selection", unpaired, a.n,
                   misplaced, extra);

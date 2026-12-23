@@ -33,7 +33,6 @@
 
 #include "backend/cpu/cpu_kernels.h"
 #include "core/ops.h"
-#include "core/winograd.h"
 
 namespace jkp {
 namespace {
@@ -1483,17 +1482,23 @@ class CpuOps : public Ops {
     return res.first->second.data();
   }
 
-  // Transformed weights for wino_rows: [blocks][16][cin][8].
+  // Transformed 3x3 weights G w G^T for wino_rows: [blocks][16][cin][8].
   const float* pack_winograd(const Param& weight) {
     auto it = winograd_weights_.find(weight.data);
     if (it != winograd_weights_.end()) return it->second.data();
-    const std::vector<float> f = winograd_weights(weight, 8);  // [cin][16][blocks][8]
-    const size_t cin = static_cast<size_t>(weight.shape[1]), blocks = (static_cast<size_t>(weight.shape[0]) + 7) / 8;
-    std::vector<float> buf(f.size());
-    for (size_t ic = 0; ic < cin; ++ic)
-      for (size_t q = 0; q < 16; ++q)
-        for (size_t b = 0; b < blocks; ++b)
-          std::memcpy(&buf[((b * 16 + q) * cin + ic) * 8], &f[((ic * 16 + q) * blocks + b) * 8], 8 * sizeof(float));
+    static const float G[4][3] = {{1.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, {0.5f, -0.5f, 0.5f}, {0.0f, 0.0f, 1.0f}};
+    const size_t cout = static_cast<size_t>(weight.shape[0]), cin = static_cast<size_t>(weight.shape[1]);
+    std::vector<float> buf((cout + 7) / 8 * 16 * cin * 8, 0.0f);
+    for (size_t oc = 0; oc < cout; ++oc)
+      for (size_t ic = 0; ic < cin; ++ic) {
+        const float* w = weight.data + (oc * cin + ic) * 9;
+        for (size_t f = 0; f < 16; ++f) {
+          float v = 0;
+          for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) v += G[f / 4][i] * G[f % 4][j] * w[i * 3 + j];
+          buf[((oc / 8 * 16 + f) * cin + ic) * 8 + oc % 8] = v;
+        }
+      }
     return winograd_weights_.emplace(weight.data, std::move(buf)).first->second.data();
   }
 
@@ -1583,7 +1588,9 @@ class CpuOps : public Ops {
     }
   }
 
-  // Output rows y and y + 1 of a 3x3 convolution by Winograd F(2x2, 3x3) (core/winograd.h), for groups [g0, g1).
+  // Output rows y and y + 1 of a 3x3 convolution by Winograd F(2x2, 3x3), for groups [g0, g1).
+  // A 2x2 block of outputs comes from a 4x4 block d of the input as A^T ((G w G^T) * (B^T d B)) A: 16
+  // multiplications instead of 36, and the direct convolution's result up to rounding.
   // The 16 frequencies are independent linear maps of the transformed input channels, so each one is a 1x1
   // convolution on a map of half the size: 2.25x fewer multiplications in all.
   // pack(ic, xs, len, buf, pitch) writes input rows y - 1 .. y + 2 of channel ic, columns [xs - 1, xs + len + 1).

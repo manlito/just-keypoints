@@ -512,10 +512,10 @@ function syncControls() {
     ? 'XFeat detects and describes keypoints (64 floats) in one light network: about a third of ALIKED\'s time on a CPU, half on a GPU.'
     : 'ALIKED detects and describes keypoints in one network.';
   $('backend-hint').textContent = raco
-    ? 'The CPU backend runs in WebAssembly on one thread: RaCo with descriptors takes about 12 s per 640x480 image.'
+    ? 'The CPU backend runs in WebAssembly on one thread: RaCo with descriptors takes 1 to 3 s per 640x480 image.'
     : xfeat
-    ? 'The CPU backend runs in WebAssembly on one thread: XFeat takes about 0.4 s per 640x480 image.'
-    : 'The CPU backend runs in WebAssembly on one thread: about a second per 640x480 image.';
+    ? 'The CPU backend runs in WebAssembly on one thread: XFeat takes about 0.1 s per 640x480 image.'
+    : 'The CPU backend runs in WebAssembly on one thread: 0.2 to 0.4 s per 640x480 image.';
   const fp16 = document.querySelector('input[name="prec"][value="fp16"]');
   fp16.disabled = raco || s.backend === 'cpu' || !state.env?.f16 || !state.env?.webgpu;
   if (fp16.disabled) document.querySelector('input[name="prec"][value="fp32"]').checked = true;

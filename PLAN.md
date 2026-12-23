@@ -39,7 +39,7 @@ SDDH runs only on the K detected keypoints, not on the dense map.
 include/jkp/jkp.h        C API (the only public header)
 src/core/                weights loader, tensor/buffer abstractions, model registry
 src/models/aliked/       ALIKED graph (built from shared ops); future detectors get a sibling folder
-src/backend/cpu/         plain C++ reference (correctness oracle, WASM fallback)
+src/backend/cpu/         C++ reference (correctness oracle, WASM fallback); cpu_kernels.inl holds the vector kernels
 src/backend/cuda/        .cu kernels
 src/backend/metal/        .metal shaders + Objective-C++ glue
 src/backend/webgpu/      .wgsl shaders + thin C++ glue (Dawn native / Emscripten)
@@ -626,7 +626,8 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - The ALIKED graph (`src/models/aliked/`) is written once against `src/core/ops.h`; a GPU backend implements
   that interface (about a dozen operations, including `detect` and `describe`). Expect to revise the interface
   when the first GPU backend shows what it needs (preallocation, fused operations).
-- The library is built with `-ffp-contract=off` so results do not depend on FMA availability.
+- The library is built with `-ffp-contract=off`, so the compiler never fuses on its own. Since the 2026-12 speedups the
+  CPU's vector kernels fuse explicitly where the instruction set has it (see those notes).
 - The CLI decodes images with a vendored `stb_image.h`; the library itself has no image-decoding code.
 - `tests/golden_test.cpp` checks every stage against a golden dump and is the main debugging tool for new backends.
 
@@ -655,7 +656,7 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - The shader source is embedded in the library (`cmake/embed_text.cmake`) and compiled at `jkp_create`
   with `newLibraryWithSource`, so building needs no Metal toolchain (`xcodebuild -downloadComponent
   MetalToolchain` is not installed on the M5). Compile options: safe math mode, precise math functions,
-  and `#pragma METAL fp contract(off)` in the source. As on CUDA, results differ from the CPU backend only
+  and `#pragma METAL fp contract(off)` in the source (convolutions call `fma` since the 2026-12 speedups). As on CUDA, results differ from the CPU backend only
   through `exp()`. Precompiling a `.metallib` (when the toolchain is present) would save the compile at startup.
 - All buffers use shared storage: the image is written and results are read in place, with no copies.
   Work is encoded into one command buffer with serial dispatch and committed only when the host needs a
@@ -789,6 +790,30 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - Not checked: Edge, Safari, Firefox, Chrome on Windows and Linux, a browser without WebGPU at all (only the
   hidden `navigator.gpu` above), and the camera (needs a device and a permission prompt).
 - RaCo in the demo: added with R6; see the notes from R6.
+
+## Notes on the 2026-12 speedups (CPU, Metal, WebGPU)
+
+- **Fused multiply-add.** Until then no backend but WebGPU fused, so that CPU, CUDA and Metal agreed almost bit for
+  bit. That cost up to half the arithmetic rate, and the reference is PyTorch, which fuses. Now the CPU kernels and
+  Metal's convolutions fuse in FP32 as well; CUDA FP32 still does not (`--fmad=false`). Errors against the reference
+  forward pass did not change; the backends differ from each other by a few roundings more. The XFeat test's
+  FP32 bound is 3e-5 (relative, was 1e-5) and 0.05 % unpaired keypoints, for every backend.
+- **CPU.** One source of vector kernels (`cpu_kernels.inl`) is compiled per instruction set: AVX-512 and AVX2 (chosen at
+  run time), and a base version for NEON, SSE2 and WebAssembly SIMD. Convolutions take strips of 96 pixels and blocks
+  of 8 output channels, with the input channels packed into the L1 cache. The pyramid stays lazy: a 1x1 convolution of
+  it runs at each part's own resolution, a 3x3 one makes the upsampled rows as it needs them. Wide 3x3 layers (32
+  channels or more on both sides) use Winograd F(2x2, 3x3). The thread pool hands out work in shrinking pieces, which
+  suits machines with fast and slow cores.
+- **Metal.** The `simdgroup_matrix` kernels with 16 output rows, before only for FP16, also run in FP32. Those with 32
+  rows stay FP16 only: beside FP32 inputs their sums do not fit the registers, and they are 2-4 times slower. The
+  residual 1x1 convolution adds in the same pass.
+- **WebGPU.** The residual 1x1 convolution and the 5x5 reflect convolution are single passes, 12-channel layers get
+  12-channel tiles, the 1x1 convolution of the pyramid runs at each part's resolution, and bind groups are cached
+  from the second image of a size on.
+- **Tried and dropped:** Winograd on Metal and WebGPU. One threadgroup load feeds one multiply-add there, where the direct
+  kernels share it among four pixels; on the M5 Pro it was up to 26 % slower (XFeat, Metal FP16, 1080p), and gained only
+  0.3 ms for XFeat on WebGPU at 640x480.
+- **Not checked:** CUDA against the new CPU backend (no NVIDIA GPU at hand), and the MSVC build of the CPU kernels.
 
 ## Open questions (decide during implementation)
 

@@ -92,6 +92,9 @@ JKP_CUDA_PROFILE=1 build/release/jkp bench image.png --backend cuda     # kernel
 JKP_WEBGPU_PROFILE=2 build/release/jkp bench image.png --backend webgpu # kernel time per operation
 ```
 
+On x86-64 the CPU backend picks AVX-512, AVX2 or SSE2 code at run time; `JKP_CPU_ISA=avx512|avx2|base` forces one.
+`JKP_WEBGPU_SOFTWARE=1` lets the WebGPU backend run on a software adapter (slow; to test it without a GPU).
+
 Options: `--backend cpu|cuda|metal|webgpu`, `--device N`, `--precision fp32|fp16`, `--top-k K`, `--scores-th T`, `--n-limit N`, `--weights file.jkpw`, `--threads N`, `--gray`.
 
 ## C API

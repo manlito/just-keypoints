@@ -33,7 +33,7 @@ detection score.
 | Option | Default | Meaning |
 |---|---|---|
 | `weightsUrl` or `weights` | | URL of the weights file, or its bytes (`ArrayBuffer`, `Uint8Array`) |
-| `backend` | `'webgpu'` | `'webgpu'`, or `'cpu'` (the CPU backend in WebAssembly: one thread, about 1.2 s at 640x480) |
+| `backend` | `'webgpu'` | `'webgpu'`, or `'cpu'` (the CPU backend in WebAssembly: one thread, 0.2-0.4 s at 640x480) |
 | `precision` | `'fp32'` | `'fp16'` needs the adapter's `shader-f16` feature; ALIKED only |
 | `topK` | `-1` | `> 0`: keep the K best keypoints. RaCo: always the best K, 2048 when not set |
 | `scoreThreshold`, `maxKeypoints` | `0.2`, `5000` | threshold mode, when `topK` is not set (ALIKED) |

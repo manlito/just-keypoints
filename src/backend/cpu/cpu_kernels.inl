@@ -257,6 +257,49 @@ void accumulate(float* acc, const float* const* rows, const float* w, int taps, 
   for (int o = 0; o < outs; o += 4) accumulate_outs<4>(acc + o * kStrip, rows, w + o, taps, len);
 }
 
+void wino_input(float* v, int vp, const float* const rows[4], int n) {
+  const float *JKP_RESTRICT r0 = rows[0], *JKP_RESTRICT r1 = rows[1], *JKP_RESTRICT r2 = rows[2],
+              *JKP_RESTRICT r3 = rows[3];
+  for (int f = 0; f < 4; ++f, v += 4 * vp) {
+    // Along y: one combination of two rows, split into even and odd columns. Then along x.
+    const float* a = f == 0 ? r0 : f == 2 ? r2 : r1;
+    const float* b = f == 0 ? r2 : f == 1 ? r2 : f == 2 ? r1 : r3;
+    const float sign = f == 1 ? 1.0f : -1.0f;
+    alignas(64) float even[kStrip + 1], odd[kStrip + 1];
+    for (int i = 0; i <= n; ++i) {
+      even[i] = a[2 * i] + sign * b[2 * i];
+      odd[i] = a[2 * i + 1] + sign * b[2 * i + 1];
+    }
+    float *JKP_RESTRICT v0 = v, *JKP_RESTRICT v1 = v + vp, *JKP_RESTRICT v2 = v + 2 * vp, *JKP_RESTRICT v3 = v + 3 * vp;
+    for (int i = 0; i < n; ++i) {
+      v0[i] = even[i] - even[i + 1];
+      v1[i] = odd[i] + even[i + 1];
+      v2[i] = even[i + 1] - odd[i];
+      v3[i] = odd[i] - odd[i + 1];
+    }
+  }
+}
+
+void wino_output(float* const dst[2], const float* acc, int ap, int n) {
+  for (int y = 0; y < 2; ++y) {
+    alignas(64) float t[4][kStrip];
+    for (int f = 0; f < 4; ++f) {
+      const float *JKP_RESTRICT m0 = acc + f * ap, *JKP_RESTRICT m1 = acc + (4 + f) * ap,
+                  *JKP_RESTRICT m2 = acc + (8 + f) * ap, *JKP_RESTRICT m3 = acc + (12 + f) * ap;
+      float* JKP_RESTRICT o = t[f];
+      if (y == 0)
+        for (int i = 0; i < n; ++i) o[i] = m0[i] + m1[i] + m2[i];
+      else
+        for (int i = 0; i < n; ++i) o[i] = m1[i] - m2[i] - m3[i];
+    }
+    float* JKP_RESTRICT d = dst[y];
+    for (int i = 0; i < n; ++i) {
+      d[2 * i] = t[0][i] + t[1][i] + t[2][i];
+      d[2 * i + 1] = t[1][i] - t[2][i] - t[3][i];
+    }
+  }
+}
+
 void deinterleave(float* JKP_RESTRICT even, float* JKP_RESTRICT odd, const float* JKP_RESTRICT src, int n) {
   for (int i = 0; i < n; ++i) even[i] = src[2 * i], odd[i] = src[2 * i + 1];
 }
@@ -529,10 +572,10 @@ void nms_restore(float* JKP_RESTRICT mask, const float* JKP_RESTRICT rest, const
   }
 }
 
-const CpuKernels kTable = {JKP_KERNELS_NAME, accumulate, finish,     deinterleave, gather4,      lerp_x,
-                           lerp_y,           bilinear4,  axpy,       sum_squares,  matvec,       gemm,
-                           max_row,          max_rows,   exp_minus,  softmax_rows, avg_pool,     nms_equal,
-                           nms_suppress,     nms_restore};
+const CpuKernels kTable = {JKP_KERNELS_NAME, accumulate,  finish,       wino_input, wino_output, deinterleave,
+                           gather4,          lerp_x,      lerp_y,       bilinear4,  axpy,        sum_squares,
+                           matvec,           gemm,        max_row,      max_rows,   exp_minus,   softmax_rows,
+                           avg_pool,         nms_equal,   nms_suppress, nms_restore};
 
 }  // namespace
 

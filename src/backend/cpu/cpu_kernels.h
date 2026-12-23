@@ -23,6 +23,12 @@ struct CpuKernels {
   // dst[x] = act(add[x] + src[x]), or act(src[x]) when add is null. dst may be src.
   void (*finish)(float* dst, const float* src, const float* add, int n, Act act);
 
+  // Winograd F(2x2, 3x3) transforms (see CpuOps::wino_rows) for n blocks of 2x2 pixels in a row. v and acc are 16
+  // rows, 4 * vertical + horizontal frequency, vp and ap floats apart. rows: 2 n + 2 pixels of 4 input rows.
+  void (*wino_input)(float* v, int vp, const float* const rows[4], int n);
+  // Two output rows of 2 n pixels.
+  void (*wino_output)(float* const dst[2], const float* acc, int ap, int n);
+
   // Even and odd elements: even[i] = src[2 i], odd[i] = src[2 i + 1], i < n.
   void (*deinterleave)(float* even, float* odd, const float* src, int n);
   // dst[i] = sum over j < 4 of w[j][i] * plane[at[j][i]].

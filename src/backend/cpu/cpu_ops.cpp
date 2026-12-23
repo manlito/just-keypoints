@@ -33,6 +33,7 @@
 
 #include "backend/cpu/cpu_kernels.h"
 #include "core/ops.h"
+#include "core/winograd.h"
 
 namespace jkp {
 namespace {
@@ -1075,7 +1076,7 @@ class CpuOps : public Ops {
     CpuPtr out = make(cout, oh, ow);
 
     if (k == 3) {
-      ConvPlan plan = conv_plan(weight, bias, nullptr, act, *out);
+      ConvPlan plan = conv_plan(weight, bias, nullptr, act, *out, false);
       const float* x_data = x.data();
       const size_t in_plane = static_cast<size_t>(x.h) * x.w;
       run_rows(plan, [&](int y, int g0, int g1) {
@@ -1482,9 +1483,23 @@ class CpuOps : public Ops {
     return res.first->second.data();
   }
 
+  // Transformed weights for wino_rows: [blocks][16][cin][8].
+  const float* pack_winograd(const Param& weight) {
+    auto it = winograd_weights_.find(weight.data);
+    if (it != winograd_weights_.end()) return it->second.data();
+    const std::vector<float> f = winograd_weights(weight, 8);  // [cin][16][blocks][8]
+    const size_t cin = static_cast<size_t>(weight.shape[1]), blocks = (static_cast<size_t>(weight.shape[0]) + 7) / 8;
+    std::vector<float> buf(f.size());
+    for (size_t ic = 0; ic < cin; ++ic)
+      for (size_t q = 0; q < 16; ++q)
+        for (size_t b = 0; b < blocks; ++b)
+          std::memcpy(&buf[((b * 16 + q) * cin + ic) * 8], &f[((ic * 16 + q) * blocks + b) * 8], 8 * sizeof(float));
+    return winograd_weights_.emplace(weight.data, std::move(buf)).first->second.data();
+  }
+
   // One convolution into `out`: its packed weights, and how its work is cut up.
   struct ConvPlan {
-    const float* w = nullptr;     // [blocks][cin * k * k][8]
+    const float* w = nullptr;     // [blocks][cin * k * k][8]; winograd: [blocks][16][cin][8]
     const Param* bias = nullptr;
     const CpuTensor* add = nullptr;  // added before the activation
     Act act = Act::None;
@@ -1492,22 +1507,27 @@ class CpuOps : public Ops {
     int cin = 0, k = 0;
     int groups = 0;         // of kGroup blocks of 8 output channels
     bool by_group = false;  // short maps: split the output channels over the threads as well
+    bool wino = false;      // conv2d by wino_rows, two rows at a time
+    int steps() const { return wino ? (out->h + 1) / 2 : out->h; }
   };
   static constexpr int kGroup = 4;
 
-  ConvPlan conv_plan(const Param& weight, const Param* bias, const CpuTensor* add, Act act, CpuTensor& out) {
+  ConvPlan conv_plan(const Param& weight, const Param* bias, const CpuTensor* add, Act act, CpuTensor& out,
+                     bool stride1) {
     ConvPlan p;
-    p.w = pack_weight(weight);
     p.bias = bias, p.add = add, p.act = act, p.out = &out;
     p.cin = weight.shape[1], p.k = weight.shape[2];
+    // Winograd pays off where the multiplications dominate: both sides wide, and rows of several vectors.
+    p.wino = stride1 && p.k == 3 && p.cin >= 32 && out.c >= 32 && out.h >= 4 && out.w >= 64;
+    p.w = p.wino ? pack_winograd(weight) : pack_weight(weight);
     p.groups = ((out.c + 7) / 8 + kGroup - 1) / kGroup;
-    p.by_group = out.h < 4 * tp_->threads() && p.groups > 1;
+    p.by_group = p.steps() < 4 * tp_->threads() && p.groups > 1;
     return p;
   }
 
-  // Calls f(y, first group, last group) over all rows and groups, in parallel.
+  // Calls f(step, first group, last group) over all rows (pairs of rows with Winograd) and groups, in parallel.
   void run_rows(const ConvPlan& p, const std::function<void(int, int, int)>& f) {
-    tp_->parallel_for(p.by_group ? p.out->h * p.groups : p.out->h, [&](int t0, int t1) {
+    tp_->parallel_for(p.by_group ? p.steps() * p.groups : p.steps(), [&](int t0, int t1) {
       for (int t = t0; t < t1; ++t) {
         if (p.by_group) f(t / p.groups, t % p.groups, t % p.groups + 1);
         else f(t, 0, p.groups);
@@ -1563,6 +1583,56 @@ class CpuOps : public Ops {
     }
   }
 
+  // Output rows y and y + 1 of a 3x3 convolution by Winograd F(2x2, 3x3) (core/winograd.h), for groups [g0, g1).
+  // The 16 frequencies are independent linear maps of the transformed input channels, so each one is a 1x1
+  // convolution on a map of half the size: 2.25x fewer multiplications in all.
+  // pack(ic, xs, len, buf, pitch) writes input rows y - 1 .. y + 2 of channel ic, columns [xs - 1, xs + len + 1).
+  template <class Pack>
+  void wino_rows(const ConvPlan& p, int y, int g0, int g1, const Pack& pack) const {
+    constexpr int kTile = 32;  // input channels at a time: their 16 maps stay in the L2 cache
+    constexpr int kIn = 2 * kStrip + 2 + kOverread, kV = kStrip + kOverread, kAcc = 16 * 8 * kStrip;
+    const int W = p.out->w, H = p.out->h, b0 = g0 * kGroup, b1 = std::min(g1 * kGroup, (p.out->c + 7) / 8);
+    thread_local std::vector<float> v(static_cast<size_t>(kTile) * 16 * kV), acc_store;
+    if (acc_store.size() < static_cast<size_t>(b1 - b0) * kAcc + 16) acc_store.resize(static_cast<size_t>(b1 - b0) * kAcc + 16);
+    float* acc = acc_store.data();
+    while (reinterpret_cast<uintptr_t>(acc) % 64) ++acc;
+    float in[4 * kIn];
+    const float* const in_rows[4] = {in, in + kIn, in + 2 * kIn, in + 3 * kIn};
+    float out_rows[2][2 * kStrip];
+    float* const outs[2] = {out_rows[0], out_rows[1]};
+
+    for (int xs = 0; xs < W; xs += 2 * kStrip) {
+      const int len = std::min(2 * kStrip, W - xs), n = (len + 1) / 2;
+      std::fill(acc, acc + static_cast<size_t>(b1 - b0) * kAcc, 0.0f);
+      if (p.bias)  // frequency (1, 1) reaches the four outputs with weight 1
+        for (int oc = b0 * 8; oc < std::min(b1 * 8, p.out->c); ++oc) {
+          float* a = acc + static_cast<size_t>(oc / 8 - b0) * kAcc + (5 * 8 + oc % 8) * kStrip;
+          std::fill(a, a + kStrip, p.bias->data[oc]);
+        }
+      for (int ic0 = 0; ic0 < p.cin; ic0 += kTile) {
+        const int nc = std::min(kTile, p.cin - ic0);
+        for (int ic = 0; ic < nc; ++ic) {
+          pack(ic0 + ic, xs, 2 * n, in, kIn);
+          k_.wino_input(&v[static_cast<size_t>(ic) * kV], kTile * kV, in_rows, n);
+        }
+        for (int f = 0; f < 16; ++f) {
+          const float* rows[kTile];
+          for (int ic = 0; ic < nc; ++ic) rows[ic] = &v[static_cast<size_t>(f * kTile + ic) * kV];
+          for (int b = b0; b < b1; ++b)
+            k_.accumulate(acc + static_cast<size_t>(b - b0) * kAcc + f * 8 * kStrip, rows,
+                          p.w + (static_cast<size_t>(b * 16 + f) * p.cin + ic0) * 8, nc, n, std::min(8, p.out->c - b * 8));
+        }
+      }
+      for (int oc = b0 * 8; oc < std::min(b1 * 8, p.out->c); ++oc) {
+        k_.wino_output(outs, acc + static_cast<size_t>(oc / 8 - b0) * kAcc + (oc % 8) * kStrip, 8 * kStrip, n);
+        for (int j = 0; j < 2 && y + j < H; ++j) {
+          const size_t at = static_cast<size_t>(y + j) * W + xs;
+          k_.finish(p.out->plane(oc) + at, outs[j], p.add ? p.add->plane(oc) + at : nullptr, len, p.act);
+        }
+      }
+    }
+  }
+
   // One output row as a linear map of `taps` input rows (a 1x1 convolution), pixels [x0, x1).
   void linear_row(const float* const* rows, int taps, const float* w, const Param* bias, const CpuTensor* add, Act act,
                   CpuTensor& out, int y, int x0, int x1) const {
@@ -1611,7 +1681,7 @@ class CpuOps : public Ops {
     if (k > 1 && lazy) return conv_pyramid(x, weight, bias, add, act, reflect);
 
     CpuPtr out = make(cout, h, w);
-    ConvPlan plan = conv_plan(weight, bias, add, act, *out);
+    ConvPlan plan = conv_plan(weight, bias, add, act, *out, true);
     const float* x_data = x.data();
     const size_t plane = static_cast<size_t>(h) * w;
     if (k == 1) {
@@ -1623,10 +1693,11 @@ class CpuOps : public Ops {
       });
       return out;
     }
-    run_rows(plan, [&](int y, int g0, int g1) {
-      conv_row(plan, y, g0, g1, [&](int ic, int xs, int len, float* buf, int pitch) {
+    run_rows(plan, [&](int step, int g0, int g1) {
+      const int y = plan.wino ? 2 * step : step, lines = plan.wino ? 4 : k;
+      auto pack = [&](int ic, int xs, int len, float* buf, int pitch) {
         const float* in = x_data + static_cast<size_t>(ic) * plane;
-        for (int ky = 0; ky < k; ++ky, buf += pitch) {
+        for (int ky = 0; ky < lines; ++ky, buf += pitch) {
           int sy = y + ky - pad;
           if (reflect) sy = mirror(sy, h);
           if (sy < 0 || sy >= h) {
@@ -1639,7 +1710,9 @@ class CpuOps : public Ops {
           std::memcpy(buf + (a - (xs - pad)), row + a, static_cast<size_t>(b - a) * sizeof(float));
           for (int i = b; i < xs + len + pad; ++i) buf[i - (xs - pad)] = reflect ? row[mirror(i, w)] : 0.0f;
         }
-      }, 1, [](int ky, int kx, int pitch) { return ky * pitch + kx; });
+      };
+      if (plan.wino) wino_rows(plan, y, g0, g1, pack);
+      else conv_row(plan, y, g0, g1, pack, 1, [](int ky, int kx, int pitch) { return ky * pitch + kx; });
     });
     return out;
   }
@@ -1717,7 +1790,7 @@ class CpuOps : public Ops {
     const CpuPyramid& p = *x.pyramid;
     const int k = weight.shape[2], pad = k / 2, H = p.height, W = p.width;
     CpuPtr out = make(weight.shape[0], H, W);
-    ConvPlan plan = conv_plan(weight, bias, add, act, *out);
+    ConvPlan plan = conv_plan(weight, bias, add, act, *out, true);
     const size_t nparts = p.parts.size();
     std::vector<AxisTaps> tx(nparts), ty(nparts);
     std::vector<std::pair<int, int>> where;  // channel of x -> part, channel of the part
@@ -1727,28 +1800,30 @@ class CpuOps : public Ops {
       if (p.scales[i] != 1) tx[i] = upsample_taps(t.w, W), ty[i] = upsample_taps(t.h, H);
       for (int c = 0; c < t.c; ++c) where.push_back({static_cast<int>(i), c});
     }
-    tp_->parallel_for(H, [&](int y0, int y1) {
-      std::vector<std::vector<ResampledRows>> up(nparts);  // [part][row mod k]
+    const int lines = plan.wino ? 4 : k;  // input rows per step
+    tp_->parallel_for(plan.steps(), [&](int s0, int s1) {
+      std::vector<std::vector<ResampledRows>> up(nparts);  // [part][row mod lines]
       for (size_t i = 0; i < nparts; ++i) {
         const CpuTensor& t = *p.parts[i];
         if (p.scales[i] == 1) continue;
-        up[i].reserve(static_cast<size_t>(k));
-        for (int j = 0; j < k; ++j) up[i].emplace_back(k_, t.data(), t.c, t.h, t.w, tx[i], ty[i]);
+        up[i].reserve(static_cast<size_t>(lines));
+        for (int j = 0; j < lines; ++j) up[i].emplace_back(k_, t.data(), t.c, t.h, t.w, tx[i], ty[i]);
       }
-      for (int y = y0; y < y1; ++y) {
+      for (int step = s0; step < s1; ++step) {
+        const int y = plan.wino ? 2 * step : step;
         int sy[17];
-        for (int ky = 0; ky < k; ++ky) {
+        for (int ky = 0; ky < lines; ++ky) {
           sy[ky] = reflect ? mirror(y + ky - pad, H) : y + ky - pad;
           if (sy[ky] < 0 || sy[ky] >= H) sy[ky] = -1;
           else
             for (auto& u : up)
-              if (!u.empty()) u[static_cast<size_t>(sy[ky] % k)].seek(sy[ky]);
+              if (!u.empty()) u[static_cast<size_t>(sy[ky] % lines)].seek(sy[ky]);
         }
-        conv_row(plan, y, 0, plan.groups, [&](int ic, int xs, int len, float* buf, int pitch) {
+        auto pack = [&](int ic, int xs, int len, float* buf, int pitch) {
           const int part = where[ic].first, c = where[ic].second;
           const CpuTensor& t = *p.parts[part];
           const int a = std::max(xs - pad, 0), b = std::min(xs + len + pad, W);
-          for (int ky = 0; ky < k; ++ky, buf += pitch) {
+          for (int ky = 0; ky < lines; ++ky, buf += pitch) {
             if (sy[ky] < 0) {
               std::fill(buf, buf + pitch, 0.0f);
               continue;
@@ -1757,7 +1832,7 @@ class CpuOps : public Ops {
             const float* row = nullptr;
             const ResampledRows* u = nullptr;
             if (p.scales[part] == 1) row = t.plane(c) + static_cast<size_t>(sy[ky]) * W;
-            else u = &up[part][static_cast<size_t>(sy[ky] % k)];
+            else u = &up[part][static_cast<size_t>(sy[ky] % lines)];
             auto edge = [&](int i) {
               if (!reflect) dst[i] = 0.0f;
               else if (row) dst[i] = row[mirror(i, W)];
@@ -1768,7 +1843,9 @@ class CpuOps : public Ops {
             else u->row(c, a, b - a, dst + a, false);
             for (int i = b; i < xs + len + pad; ++i) edge(i);
           }
-        }, 1, [](int ky, int kx, int pitch) { return ky * pitch + kx; });
+        };
+        if (plan.wino) wino_rows(plan, y, 0, plan.groups, pack);
+        else conv_row(plan, y, 0, plan.groups, pack, 1, [](int ky, int kx, int pitch) { return ky * pitch + kx; });
       }
     });
     return out;
@@ -1852,7 +1929,7 @@ class CpuOps : public Ops {
   const CpuKernels& k_ = cpu_kernels();
   std::shared_ptr<ThreadPool> tp_;
   CpuPoolPtr pool_;
-  std::map<const float*, std::vector<float>> packed_weights_;
+  std::map<const float*, std::vector<float>> packed_weights_, winograd_weights_;
   CpuProfiler prof_;
 };
 

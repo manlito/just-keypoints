@@ -1,4 +1,4 @@
-// Weights of the Winograd F(2x2, 3x3) convolutions (Metal and WebGPU backends).
+// Weights of the Winograd F(2x2, 3x3) convolutions (CPU, Metal and WebGPU backends).
 //
 // A 2x2 block of outputs comes from a 4x4 block d of the input as A^T ((G w G^T) * (B^T d B)) A: 16
 // multiplications instead of 36. The kernels compute both transforms of the feature maps; the one of the weights

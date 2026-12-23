@@ -258,8 +258,8 @@ int run_xfeat(const jkp::Weights& weights, const std::string& backend) {
       da.insert(da.end(), &a.desc[64 * i], &a.desc[64 * i] + 64);
       dg.insert(dg.end(), &g.desc[64 * it->second], &g.desc[64 * it->second] + 64);
     }
-    // The same rounding can tie or untie a maximum with its neighbour; at most 0.05 % of the keypoints on
-    // WebGPU in FP32, none on Metal; FP16 changes about 1.5 % of them.
+    // The same rounding can tie or untie a maximum with its neighbour; at most 0.05 % of the
+    // keypoints in FP32; FP16 changes about 1.5 % of them.
     std::map<std::pair<float, float>, int> in_cpu;
     for (int i = 0; i < a.n; ++i) in_cpu[{a.xy[2 * i], a.xy[2 * i + 1]}] = i;
     int extra = 0;

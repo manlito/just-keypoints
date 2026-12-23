@@ -236,6 +236,9 @@ class Context {
 
   bool fp16() const { return fp16_; }
   bool has_sgemm() const { return has_sgemm_; }
+  // The kernels with 32 output rows keep 16 matrices of sums per SIMD group. Beside FP32 inputs that no longer
+  // fits the registers and they are 2 to 4 times slower than the others (M5 Pro), so they are for FP16.
+  bool wide_sgemm() const { return has_sgemm_ && fp16_; }
 
   // Device copy of a weight tensor, made on first use and cached by its host address, so weights must stay
   // alive and unchanged for the backend's lifetime (see jkp_ctx).
@@ -643,7 +646,7 @@ class MetalOps : public Ops {
                        Act act) override {
     const MetalTensor &x = dev(xp), &r = dev(residual);
     const int cout = weight.shape[0], hw = x.h * x.w;
-    const bool small_sgemm = ctx_->has_sgemm() && cout >= 16 && x.c >= 16 && hw < 4096;
+    const bool small_sgemm = ctx_->wide_sgemm() && cout >= 16 && x.c >= 16 && hw < 4096;
     if (weight.shape[2] != 1 || x.pyramid || hw < 512 || small_sgemm)
       return Ops::conv2d_add(xp, weight, bias, residual, act);
     if (r.c != cout || r.h != x.h || r.w != x.w) throw std::runtime_error("conv2d_add: shape mismatch");
@@ -730,9 +733,10 @@ class MetalOps : public Ops {
                          out->d());
         return out;
       }
-      if (ctx_->has_sgemm() && !f32_out && cout >= 16 && cin >= 16 && hw >= 256) {
+      if (ctx_->has_sgemm() && !f32_out && cout >= 16 && cin >= 16 && hw >= 256 &&
+          (ctx_->wide_sgemm() || x.h >= 8)) {
         const View w16 = ctx_->param_tiled(weight, 16);
-        if (cout < 32 && x.h >= 8) {
+        if (!ctx_->wide_sgemm() || (cout < 32 && x.h >= 8)) {
           MTLSize grid = MTLSizeMake((x.w + 31) / 32, (x.h + 7) / 8, (cout + 15) / 16);
           ctx_->run_groups(format("k_conv3x3_sgemm%s_m16_2r", reflect ? "_r" : "").c_str(), grid,
                            MTLSizeMake(128, 1, 1), xv, w16, b, bias ? 1 : 0, cin, cout, x.h, x.w, act_id(act), out->d());
@@ -766,7 +770,7 @@ class MetalOps : public Ops {
                   cin, cout, x.h, x.w, act_id(act), out->d());
       }
     } else if (k == 1) {
-      if (ctx_->has_sgemm() && cout >= 16 && cin >= 16 && hw >= 512) {
+      if (ctx_->wide_sgemm() && cout >= 16 && cin >= 16 && hw >= 512) {
         const int bm = (f32_out || cout >= 32) ? 32 : 16;
         const View w16 = ctx_->param_tiled(weight, 16);
         if (!f32_out && hw < 4096) {
@@ -826,7 +830,7 @@ class MetalOps : public Ops {
     Buffer<uint8_t> col(ctx_, static_cast<size_t>(count(static_cast<long long>(cin) * 9 * hw)) * elem());
     ctx_->run("k_deform_sample", 9LL * hw, x.d(), dev(offset).d(), cin, h, w, max_offset, col.view());
     MetalPtr out = make(cout, h, w);
-    if (ctx_->has_sgemm() && cout >= 16 && hw >= 256) {
+    if (ctx_->wide_sgemm() && cout >= 16 && hw >= 256) {
       if (hw < 4096) {
         const int bm = 16;
         MTLSize grid = MTLSizeMake((hw + 63) / 64, (cout + bm - 1) / bm, 1);

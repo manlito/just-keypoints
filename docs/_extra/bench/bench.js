@@ -186,7 +186,7 @@ function update() {
     ? 'XFeat detects and describes keypoints (64 floats) in one light network.'
     : 'ALIKED detects and describes keypoints in one network.';
   $('backend-hint').textContent = 'The CPU backend runs on one thread and times 640x480 only: ' +
-    (raco ? ($('rdesc').checked ? 'about 12 s' : 'about 11 s') : xfeat ? 'about 0.4 s' : 'about a second') + ' per image.';
+    (raco ? '1 to 3 s' : xfeat ? 'about 0.1 s' : '0.2 to 0.4 s') + ' per image.';
   if (cpu) {
     const [runs, warmup] = raco ? [3, 1] : [5, 1];
     $('runs').value = Math.min(+$('runs').value, runs);

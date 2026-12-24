@@ -21,7 +21,8 @@ features.xy, features.score, features.desc           # (n, 2), (n,), (n, 128) fl
 ```
 
 The keyword arguments of `Extractor` are the fields of the C API's `jkp_config`: `model="raco"` with
-`descriptor="aliked-n16"`, `precision="fp16"`, `score_threshold`, `max_keypoints`, `device`, and `weights`
+`descriptor="aliked-n16"`, `precision="fp16"`, `score_threshold`, `max_keypoints`, `grid=(16, 12)` (grid mode, see
+[Quick start](quickstart.md)), `device`, and `weights`
 (a `.jkpw` path or its bytes). RaCo's results add `rank` and `cov`.
 
 ## From source

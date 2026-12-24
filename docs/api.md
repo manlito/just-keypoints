@@ -27,6 +27,7 @@ A context must not be used from several threads at once. Use one context per thr
 | `top_k` | `> 0`: keep the `top_k` best keypoints. Otherwise threshold mode |
 | `score_threshold` | threshold mode: keep keypoints scoring above it (default 0.2) |
 | `max_keypoints` | threshold mode: at most this many, best first when there are more (default 5000) |
+| `grid_cols`, `grid_rows` | both `> 0`: grid mode. The cap above keeps the best keypoints of each cell of a `grid_cols` x `grid_rows` grid instead of the best overall, in rounds (the next best of every cell per round; ties by score), so the result is in round order. Every model. Both 0 (default): off; only one set: `jkp_create` fails |
 | `num_threads` | CPU backend worker threads; 0 = all hardware threads |
 | `device` | CUDA and Metal: device index, 0 = the first |
 | `precision` | `JKP_PRECISION_FP32` (default, matches the original) or `JKP_PRECISION_FP16` (GPU backends); `jkp_create` fails when the backend does not support it |

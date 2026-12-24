@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 
+#include "core/grid.h"
 #include "core/weights.h"
 
 namespace jkp {
@@ -25,6 +26,9 @@ struct DetectParams {
   int top_k = -1;          // > 0: top-k mode, otherwise threshold mode
   float scores_th = 0.2f;  // threshold mode: keep nms score > scores_th (falls back to the mean score)
   int n_limit = 5000;      // threshold mode: cap, best first when exceeded
+  // On: the cap (top_k, or n_limit in threshold mode) keeps keypoints spread over the grid (grid_select)
+  // instead of the best ones. Backends ignore it: the model asks them for every candidate and selects.
+  Grid grid;
 };
 
 struct Keypoints {
@@ -48,6 +52,7 @@ struct RacoDetectParams {
   int top_k = 2048;          // number of keypoints, best first; fewer when the image has fewer local maxima
   int window = 3;            // NMS and refinement window (3 = 3x3)
   float temperature = 0.5f;  // refinement softmax temperature
+  bool all = false;          // every local maximum, in raster order; top_k is not used (grid mode selects)
 };
 
 struct RacoKeypoints {
@@ -62,6 +67,7 @@ struct XfeatDetectParams {
   int top_k = 4096;          // number of keypoints, best first; fewer when fewer pass the threshold
   float threshold = 0.05f;   // keypoint heatmap value a local maximum must exceed
   int window = 5;            // NMS window (5 = 5x5)
+  bool all = false;          // every keypoint above the threshold, in raster order; top_k is not used
 };
 
 struct XfeatKeypoints {

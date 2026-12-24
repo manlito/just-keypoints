@@ -42,7 +42,8 @@ export function rgba(image) {
 // options: weightsUrl or weights (ArrayBuffer / Uint8Array of a .jkpw file); backend 'webgpu' (default)
 // or 'cpu'; precision 'fp32' (default) or 'fp16' (needs shader-f16; ALIKED only); topK (> 0: keep the best
 // K) or scoreThreshold (0.2) and maxKeypoints (5000). RaCo: always the best topK (2048 by default);
-// descriptorWeightsUrl or descriptorWeights (aliked-n16) for descriptors; skipRanker, skipCovariance.
+// descriptorWeightsUrl or descriptorWeights (aliked-n16) for descriptors; skipRanker, skipCovariance;
+// grid: [cols, rows] spreads the kept keypoints over that grid of the image instead of the best overall.
 export async function create(options = {}) {
   const M = await module();
   const backend = options.backend ?? 'webgpu';
@@ -60,7 +61,8 @@ export async function create(options = {}) {
   try {
     handle = await M._jkpw_create(BACKENDS[backend], PRECISIONS[precision], wp, bytes.length, dp, dbytes ? dbytes.length : 0,
                                   options.topK ?? -1, options.scoreThreshold ?? 0.2, options.maxKeypoints ?? 5000,
-                                  options.skipRanker ? 1 : 0, options.skipCovariance ? 1 : 0);
+                                  options.skipRanker ? 1 : 0, options.skipCovariance ? 1 : 0,
+                                  options.grid?.[0] ?? 0, options.grid?.[1] ?? 0);
   } finally {
     M._free(wp);  // jkp_create copies the weights
     if (dp) M._free(dp);

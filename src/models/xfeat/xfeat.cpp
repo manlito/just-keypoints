@@ -29,7 +29,7 @@ Xfeat::Xfeat(const Weights& weights) {
 }
 
 void Xfeat::extract(Ops& ops, const uint8_t* data, int width, int height, int stride, int channels, int top_k,
-                    Features* out, const StageSink& sink) const {
+                    const Grid& grid, Features* out, const StageSink& sink) const {
   // The network sees the image resized down to a multiple of 32, as the original.
   const int H = height / 32 * 32, W = width / 32 * 32;
   if (H == 0 || W == 0) throw std::runtime_error("xfeat needs an image of at least 32 x 32 pixels");
@@ -82,6 +82,8 @@ void Xfeat::extract(Ops& ops, const uint8_t* data, int width, int height, int st
 
   XfeatDetectParams params = detect_;
   if (top_k > 0) params.top_k = top_k;
+  const int keep_k = params.top_k;
+  params.all = grid.on();  // every candidate above the threshold; the grid picks keep_k
   XfeatKeypoints kpts;
   ops.detect_xfeat(logits, heatmap, feats_n, params, &kpts);
 
@@ -98,6 +100,7 @@ void Xfeat::extract(Ops& ops, const uint8_t* data, int width, int height, int st
   out->desc = std::move(kpts.desc);
   out->rank.clear();
   out->cov.clear();
+  if (grid.on()) keep(out, grid_select(out->xy.data(), out->score.data(), out->n, width, height, grid, keep_k));
 }
 
 }  // namespace jkp

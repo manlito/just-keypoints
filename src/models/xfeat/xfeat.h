@@ -19,9 +19,9 @@ class Xfeat {
   using StageSink = std::function<void(const char* name, const TensorPtr& tensor)>;
 
   // data: 8-bit image with 1, 3 or 4 channels, at least 32 x 32. top_k <= 0: the default stored in the
-  // weights file (4096).
+  // weights file (4096). grid on: the top_k keypoints spread over the grid (grid_select).
   void extract(Ops& ops, const uint8_t* data, int width, int height, int stride, int channels, int top_k,
-               Features* out, const StageSink& sink = nullptr) const;
+               const Grid& grid, Features* out, const StageSink& sink = nullptr) const;
 
   int descriptor_dim() const { return 64; }
 

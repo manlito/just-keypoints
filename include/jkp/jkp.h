@@ -60,6 +60,16 @@ typedef struct {
      fp16 needs the device to have the shader-f16 feature. `device` above is not used by WebGPU. */
   void* webgpu_instance;
   void* webgpu_device;
+  /* Grid mode: both > 0 spreads the kept keypoints over a grid_cols x grid_rows grid of the image instead
+     of keeping the best ones overall, which crowd into the most textured regions. The number kept and the
+     candidates are as in the selection above (top_k, or max_keypoints above score_threshold; raco and
+     xfeat: their top_k); what changes is which of them are kept. They are taken in rounds: each round
+     takes the next best keypoint of every cell that has one left, best first within the round, so a cell
+     with few candidates gives its share to the others. The result is in round order: any prefix of it is
+     spread as evenly as the whole. In top_k mode it holds fewer than top_k only when the image has fewer
+     local maxima. Both 0 (default): off. */
+  int grid_cols;
+  int grid_rows;
 } jkp_config;
 
 typedef struct {

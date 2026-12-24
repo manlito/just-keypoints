@@ -3980,6 +3980,13 @@ class Selection {
     g_profile.tag("rank sort");
     launch_grid_s(s, k_rank_sort_dev, dim3((max_best + 255) / 256), dim3(256), v_, unsorted.get(), state, dst);
   }
+  // Every element > 0 (count(kGreater, 0) must have returned `count`), in raster order, with
+  // state[4] = count as top_dev leaves it.
+  void write_all(int count, int* dst, unsigned* state) {
+    launch_grid_s(pool_->stream(), k_radix_init, dim3(1), dim3(1), state, static_cast<unsigned>(count),
+                  offsets_.get() + blocks_, 0);
+    write(kGreater, 0.0f, count, dst);
+  }
   void top(int best, int* dst) {
     Buffer<unsigned> state(pool_, 5);
     top_dev(best, dst, state.get(), false);
@@ -4758,18 +4765,19 @@ class CudaOps : public Ops {
     // The best top_k of the maxima; for moderate top_k (<= 8192) clamp on device -> single sync per frame!
     g_profile.tag("detect_raco select");
     Selection select(pool_, nms.get(), n);
-    const int req = std::min(std::max(params.top_k, 0), n);
+    const int req = params.all ? n : std::min(std::max(params.top_k, 0), n);
     if (req == 0) return;
     int max_kept = req;
     bool clamp_on_dev = true;
-    if (req > 8192) {
+    if (req > 8192 || params.all) {
       max_kept = std::min(req, select.count(kGreater, 0.0f));
       if (max_kept == 0) return;
       clamp_on_dev = false;
     }
     Buffer<unsigned> state(pool_, 5);
     Buffer<int> idx(pool_, max_kept);
-    select.top_dev(max_kept, idx.get(), state.get(), clamp_on_dev);
+    if (params.all) select.write_all(max_kept, idx.get(), state.get());
+    else select.top_dev(max_kept, idx.get(), state.get(), clamp_on_dev);
 
     // Refinement and sampling of the kept keypoints only.
     const size_t mk = static_cast<size_t>(max_kept);
@@ -4911,11 +4919,11 @@ class CudaOps : public Ops {
     }
     g_profile.tag("detect_xfeat select");
     Selection select(pool_, score.get(), n);
-    const int req = std::min(std::max(params.top_k, 0), n);
+    const int req = params.all ? n : std::min(std::max(params.top_k, 0), n);
     if (req == 0) return;
     int max_kept = req;
     bool clamp_on_dev = true;
-    if (req > 8192) {
+    if (req > 8192 || params.all) {
       max_kept = std::min(req, select.count(kGreater, 0.0f));
       if (max_kept == 0) return;
       clamp_on_dev = false;
@@ -4923,7 +4931,8 @@ class CudaOps : public Ops {
     const size_t mk = static_cast<size_t>(max_kept);
     Buffer<unsigned> state(pool_, 5);
     Buffer<int> idx(pool_, mk), pix(pool_, 2 * mk);
-    select.top_dev(max_kept, idx.get(), state.get(), clamp_on_dev);
+    if (params.all) select.write_all(max_kept, idx.get(), state.get());
+    else select.top_dev(max_kept, idx.get(), state.get(), clamp_on_dev);
     g_profile.tag("detect_xfeat describe");
     Buffer<float> desc(pool_, mk * dim), s(pool_, mk);
     launch(k_xfeat_describe<R>, static_cast<long long>(max_kept) * dim, f.as<R>(), dim, h8, w8, score.get(), idx.get(),

@@ -16,6 +16,7 @@ struct RacoOptions {
   int top_k = 0;           // number of keypoints; <= 0 uses the default stored in the weights file (2048)
   bool ranker = true;      // run the ranker head (Features::rank)
   bool covariance = true;  // run the covariance head (Features::cov)
+  Grid grid;               // on: the top_k keypoints spread over the grid (grid_select)
 };
 
 class Raco {

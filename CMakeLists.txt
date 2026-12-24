@@ -113,6 +113,9 @@ add_library(jkp
   src/models/raco/raco.cpp
   src/models/xfeat/xfeat.cpp
   src/backend/cpu/cpu_ops.cpp
+  src/backend/cpu/cpu_kernels_base.cpp
+  src/backend/cpu/cpu_kernels_avx2.cpp
+  src/backend/cpu/cpu_kernels_avx512.cpp
   "${embed_cpp}")
 target_include_directories(jkp PUBLIC include PRIVATE src)
 find_package(Threads REQUIRED)
@@ -120,6 +123,19 @@ target_link_libraries(jkp PRIVATE Threads::Threads)
 if(NOT MSVC)
   # -ffp-contract=off: keep float32 results independent of FMA availability (see PLAN.md, notes from M1).
   target_compile_options(jkp PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wall;-Wextra;-ffp-contract=off>)
+endif()
+
+# CPU kernels: the same source per instruction set, chosen at run time (src/backend/cpu/cpu_kernels.h).
+if(EMSCRIPTEN)
+  set_source_files_properties(src/backend/cpu/cpu_kernels_base.cpp PROPERTIES COMPILE_OPTIONS "-msimd128")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+  if(MSVC)
+    set_source_files_properties(src/backend/cpu/cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/backend/cpu/cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  else()
+    set_source_files_properties(src/backend/cpu/cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(src/backend/cpu/cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
+  endif()
 endif()
 
 if(JKP_HAVE_CUDA)

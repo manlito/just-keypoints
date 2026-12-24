@@ -8,9 +8,11 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -23,29 +25,18 @@
 #include <utility>
 #include <vector>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#define JKP_CPU_AVX2 1
-#else
-#define JKP_CPU_AVX2 0
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
 #endif
 
+#include "backend/cpu/cpu_kernels.h"
 #include "core/ops.h"
 
 namespace jkp {
 namespace {
-
-#if JKP_CPU_AVX2
-inline bool cpu_has_avx2() {
-  static const bool has = [] {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return has;
-}
-#else
-inline bool cpu_has_avx2() { return false; }
-#endif
 
 // ---------------------------------------------------------------------------------------------
 // Optional per-op profiler (JKP_CPU_PROFILE=1)
@@ -110,14 +101,30 @@ struct ProfileScope {
 
 thread_local bool g_in_worker = false;
 
+inline void prefetch(const float* p) {
+#if defined(__x86_64__) || defined(_M_X64)
+  _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);
+#elif defined(__GNUC__)
+  __builtin_prefetch(p);
+#else
+  (void)p;
+#endif
+}
+
+[[maybe_unused]] inline void spin_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+  _mm_pause();
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+  __asm__ __volatile__("isb");  // "yield" does nothing on most cores
+#endif
+}
+
 class ThreadPool {
  public:
   explicit ThreadPool(int num_threads) : threads_(std::max(1, num_threads)) {
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
     workers_.reserve(static_cast<size_t>(threads_ - 1));
-    for (int t = 1; t < threads_; ++t) {
-      workers_.emplace_back([this, t] { worker_loop(t); });
-    }
+    for (int t = 1; t < threads_; ++t) workers_.emplace_back([this] { worker_loop(); });
 #else
     threads_ = 1;
 #endif
@@ -128,7 +135,7 @@ class ThreadPool {
     {
       std::lock_guard<std::mutex> lock(mu_);
       stop_ = true;
-      ++epoch_;
+      epoch_.fetch_add(1, std::memory_order_release);
     }
     cv_.notify_all();
     for (auto& w : workers_) w.join();
@@ -137,10 +144,11 @@ class ThreadPool {
 
   int threads() const { return threads_; }
 
+  // Runs fn on ranges that cover [0, n). A thread takes a new range when it is done with the last one, large
+  // ranges first, so that slower cores (efficiency cores, a busy machine) do not hold up the others.
   void parallel_for(int n, const std::function<void(int, int)>& fn) {
     if (n <= 0) return;
-    const int parts = std::min(threads_, n);
-    if (parts <= 1 || g_in_worker) {
+    if (threads_ <= 1 || n == 1 || g_in_worker) {
       fn(0, n);
       return;
     }
@@ -149,30 +157,29 @@ class ThreadPool {
       std::lock_guard<std::mutex> lock(mu_);
       task_ = &fn;
       total_ = n;
-      parts_ = parts;
-      done_.store(0, std::memory_order_relaxed);
+      next_.store(0, std::memory_order_relaxed);
       epoch_.fetch_add(1, std::memory_order_release);
     }
     cv_.notify_all();
-
-    g_in_worker = true;
-    fn(0, static_cast<int>(static_cast<long long>(n) / parts));
-    g_in_worker = false;
-
-    const int expected = threads_ - 1;
-    // Spin briefly before waiting on condition variable; chunks are balanced so workers finish together.
-    int spins = 0;
-    while (done_.load(std::memory_order_acquire) < expected) {
-      if (++spins < 2000) {
-#if JKP_CPU_AVX2
-        _mm_pause();
-#endif
+    run(fn, n);
+    // Everything is handed out: workers that have not joined by now need not, only wait for those that have.
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      task_ = nullptr;
+    }
+    for (int spins = 0; active_.load(std::memory_order_acquire) > 0; ++spins) {
+      if (spins < 4000) {
+        spin_pause();
       } else {
-        std::unique_lock<std::mutex> lock(done_mu_);
-        done_cv_.wait(lock, [&] { return done_.load(std::memory_order_acquire) >= expected; });
+        std::unique_lock<std::mutex> lock(mu_);
+        done_cv_.wait(lock, [&] { return active_.load(std::memory_order_acquire) == 0; });
       }
     }
-    task_ = nullptr;
+    if (error_) {
+      std::exception_ptr e = error_;
+      error_ = nullptr;
+      std::rethrow_exception(e);
+    }
 #else
     fn(0, n);
 #endif
@@ -180,35 +187,44 @@ class ThreadPool {
 
  private:
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-  void worker_loop(int tid) {
+  void run(const std::function<void(int, int)>& fn, int n) {
+    g_in_worker = true;
+    try {
+      int begin = next_.load(std::memory_order_relaxed);
+      while (begin < n) {
+        const int end = begin + std::max(1, (n - begin) / (2 * threads_));
+        if (!next_.compare_exchange_weak(begin, end, std::memory_order_relaxed)) continue;
+        fn(begin, end);
+        begin = next_.load(std::memory_order_relaxed);
+      }
+    } catch (...) {
+      next_.store(n, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!error_) error_ = std::current_exception();
+    }
+    g_in_worker = false;
+  }
+
+  void worker_loop() {
     uint64_t seen = 0;
     for (;;) {
-      uint64_t cur = epoch_.load(std::memory_order_acquire);
-      if (cur == seen) {
-        // Brief spin for back-to-back ops within a frame.
-        for (int s = 0; s < 1000 && cur == seen; ++s) {
-#if JKP_CPU_AVX2
-          _mm_pause();
-#endif
-          cur = epoch_.load(std::memory_order_acquire);
-        }
-        if (cur == seen) {
-          std::unique_lock<std::mutex> lock(mu_);
-          cv_.wait(lock, [&] { return epoch_.load(std::memory_order_acquire) != seen; });
-          cur = epoch_.load(std::memory_order_acquire);
-        }
+      // Brief spin for back-to-back ops within a frame.
+      for (int s = 0; s < 2000 && epoch_.load(std::memory_order_acquire) == seen; ++s) spin_pause();
+      const std::function<void(int, int)>* task;
+      int n;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&] { return epoch_.load(std::memory_order_relaxed) != seen; });
+        seen = epoch_.load(std::memory_order_relaxed);
+        if (stop_) return;
+        task = task_;
+        n = total_;
+        if (task) active_.fetch_add(1, std::memory_order_relaxed);
       }
-      seen = cur;
-      if (stop_) return;
-      if (tid < parts_) {
-        const int begin = static_cast<int>(static_cast<long long>(total_) * tid / parts_);
-        const int end = static_cast<int>(static_cast<long long>(total_) * (tid + 1) / parts_);
-        g_in_worker = true;
-        (*task_)(begin, end);
-        g_in_worker = false;
-      }
-      if (done_.fetch_add(1, std::memory_order_release) + 1 == threads_ - 1) {
-        std::lock_guard<std::mutex> lock(done_mu_);
+      if (!task) continue;
+      run(*task, n);
+      if (active_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> lock(mu_);
         done_cv_.notify_one();
       }
     }
@@ -216,14 +232,13 @@ class ThreadPool {
 
   std::vector<std::thread> workers_;
   std::mutex mu_;
-  std::condition_variable cv_;
-  std::mutex done_mu_;
-  std::condition_variable done_cv_;
+  std::condition_variable cv_, done_cv_;
   std::atomic<uint64_t> epoch_{0};
-  std::atomic<int> done_{0};
+  std::atomic<int> next_{0};    // first item not handed out
+  std::atomic<int> active_{0};  // workers inside the current task
   const std::function<void(int, int)>* task_ = nullptr;
   int total_ = 0;
-  int parts_ = 0;
+  std::exception_ptr error_;
   bool stop_ = false;
 #endif
   int threads_;
@@ -252,7 +267,17 @@ class CpuPool {
         return p;
       }
     }
-    return static_cast<float*>(::operator new[](n * sizeof(float), std::align_val_t{kAlign}));
+    // Room for the kernels to read whole vectors at the end of the last row.
+    const size_t bytes = (n + kOverread) * sizeof(float);
+    float* p = static_cast<float*>(::operator new[](bytes, std::align_val_t{kAlign}));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // Feature maps are walked across many planes at once: one TLB entry per plane and row with 4 KB pages.
+    constexpr uintptr_t kHuge = uintptr_t{1} << 21;
+    const uintptr_t a = (reinterpret_cast<uintptr_t>(p) + 4095) & ~uintptr_t{4095};
+    const uintptr_t b = (reinterpret_cast<uintptr_t>(p) + bytes) & ~uintptr_t{4095};
+    if (b > a && b - a >= 2 * kHuge) madvise(reinterpret_cast<void*>(a), b - a, MADV_HUGEPAGE);
+#endif
+    return p;
   }
 
   void release(float* p, size_t count) {
@@ -281,6 +306,22 @@ class CpuPool {
   size_t cached_bytes_ = 0;
 };
 using CpuPoolPtr = std::shared_ptr<CpuPool>;
+
+// Uninitialized scratch from the pool.
+class Scratch {
+ public:
+  Scratch(CpuPool& pool, size_t n) : pool_(pool), n_(n), p_(pool.alloc(n)) {}
+  ~Scratch() { pool_.release(p_, n_); }
+  Scratch(const Scratch&) = delete;
+  Scratch& operator=(const Scratch&) = delete;
+  float* data() const { return p_; }
+  float& operator[](size_t i) const { return p_[i]; }
+
+ private:
+  CpuPool& pool_;
+  size_t n_;
+  float* p_;
+};
 
 struct CpuTensor;
 using CpuPtr = std::shared_ptr<CpuTensor>;
@@ -337,112 +378,6 @@ const CpuTensor& cpu(const TensorPtr& t) { return static_cast<const CpuTensor&>(
 
 inline int mirror(int i, int n) { return i < 0 ? -i : (i >= n ? 2 * (n - 1) - i : i); }
 
-inline float selu(float x) {
-  const float alpha = 1.6732632423543772848170429916717f, scale = 1.0507009873554804934193349852946f;
-  return x > 0 ? scale * x : scale * (alpha * (std::exp(x) - 1.0f));
-}
-
-inline void activate_scalar(float* v, int n, Act act) {
-  if (act == Act::Selu) {
-    for (int i = 0; i < n; ++i) v[i] = selu(v[i]);
-  } else if (act == Act::Sigmoid) {
-    for (int i = 0; i < n; ++i) v[i] = 1.0f / (1.0f + std::exp(-v[i]));
-  } else if (act == Act::LeakyRelu) {
-    for (int i = 0; i < n; ++i) v[i] = v[i] > 0 ? v[i] : 0.01f * v[i];
-  } else if (act == Act::Relu) {
-    for (int i = 0; i < n; ++i) v[i] = v[i] > 0 ? v[i] : 0.0f;
-  }
-}
-
-#if JKP_CPU_AVX2
-// Accurate float32 exp(x) in AVX2 (Cody-Waite reduction + Cephes degree-5 polynomial, < 2 ULP).
-__attribute__((target("avx2"))) static inline __m256 expf_avx2(__m256 x) {
-  const __m256 lo = _mm256_set1_ps(-87.33654475f);
-  const __m256 hi = _mm256_set1_ps(88.37626266f);
-  const __m256 zero = _mm256_setzero_ps();
-  const __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
-  x = _mm256_max_ps(_mm256_min_ps(x, hi), lo);
-  const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
-  const __m256 half = _mm256_set1_ps(0.5f);
-  const __m256 one = _mm256_set1_ps(1.0f);
-  __m256 fx = _mm256_floor_ps(_mm256_add_ps(_mm256_mul_ps(x, log2e), half));
-  const __m256 c1 = _mm256_set1_ps(0.693359375f);
-  const __m256 c2 = _mm256_set1_ps(-2.12194440e-4f);
-  __m256 r = _mm256_sub_ps(_mm256_sub_ps(x, _mm256_mul_ps(fx, c1)), _mm256_mul_ps(fx, c2));
-  __m256 p = _mm256_set1_ps(1.9875691500e-4f);
-  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.3981999507e-3f));
-  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(8.3334519073e-3f));
-  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(4.1665795894e-2f));
-  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.6666665459e-1f));
-  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(5.0000001201e-1f));
-  __m256 r2 = _mm256_mul_ps(r, r);
-  p = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(p, r2), r), one);
-  __m256i emm0 = _mm256_cvttps_epi32(fx);
-  emm0 = _mm256_add_epi32(emm0, _mm256_set1_epi32(0x7f));
-  emm0 = _mm256_slli_epi32(emm0, 23);
-  __m256 res = _mm256_mul_ps(p, _mm256_castsi256_ps(emm0));
-  return _mm256_blendv_ps(res, zero, under);
-}
-
-__attribute__((target("avx2"))) void activate_avx2(float* v, int n, Act act) {
-  if (act == Act::None) return;
-  int i = 0;
-  if (act == Act::Relu) {
-    const __m256 zero = _mm256_setzero_ps();
-    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(v + i, _mm256_max_ps(_mm256_loadu_ps(v + i), zero));
-  } else if (act == Act::LeakyRelu) {
-    const __m256 zero = _mm256_setzero_ps();
-    const __m256 slope = _mm256_set1_ps(0.01f);
-    for (; i + 8 <= n; i += 8) {
-      __m256 x = _mm256_loadu_ps(v + i);
-      __m256 mask = _mm256_cmp_ps(x, zero, _CMP_GT_OQ);
-      _mm256_storeu_ps(v + i, _mm256_blendv_ps(_mm256_mul_ps(x, slope), x, mask));
-    }
-  } else if (act == Act::Selu) {
-    const __m256 zero = _mm256_setzero_ps();
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 valpha = _mm256_set1_ps(1.6732632423543772848170429916717f);
-    const __m256 vscale = _mm256_set1_ps(1.0507009873554804934193349852946f);
-    for (; i + 8 <= n; i += 8) {
-      __m256 x = _mm256_loadu_ps(v + i);
-      __m256 gt = _mm256_cmp_ps(x, zero, _CMP_GT_OQ);
-      __m256 pos = _mm256_mul_ps(vscale, x);
-      int mask = _mm256_movemask_ps(gt);
-      if (mask == 0xff) {
-        _mm256_storeu_ps(v + i, pos);
-      } else {
-        __m256 neg = _mm256_mul_ps(vscale, _mm256_mul_ps(valpha, _mm256_sub_ps(expf_avx2(_mm256_min_ps(x, zero)), one)));
-        _mm256_storeu_ps(v + i, _mm256_blendv_ps(neg, pos, gt));
-      }
-    }
-  } else if (act == Act::Sigmoid) {
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 zero = _mm256_setzero_ps();
-    for (; i + 8 <= n; i += 8) {
-      __m256 x = _mm256_loadu_ps(v + i);
-      __m256 ex = expf_avx2(_mm256_sub_ps(zero, x));
-      _mm256_storeu_ps(v + i, _mm256_div_ps(one, _mm256_add_ps(one, ex)));
-    }
-  }
-  activate_scalar(v + i, n - i, act);
-}
-#endif
-
-inline void activate(float* v, int n, Act act) {
-  if (act == Act::None) return;
-#if JKP_CPU_AVX2
-  if (cpu_has_avx2()) {
-    activate_avx2(v, n, act);
-    return;
-  }
-#endif
-  activate_scalar(v, n, act);
-}
-
-inline void axpy_scalar(float a, const float* x, float* y, int n) {
-  for (int i = 0; i < n; ++i) y[i] += a * x[i];
-}
-
 // Bilinear sample with zeros outside the map (PyTorch grid_sample, padding_mode = zeros).
 inline void bilinear_setup(float x, float y, int w, int h, int idx[4], float wt[4]) {
   float x0f = std::floor(x), y0f = std::floor(y);
@@ -478,731 +413,92 @@ inline float upsample_ratio(int in, int out) {
   return out > 1 ? static_cast<float>(in - 1) / static_cast<float>(out - 1) : 0.0f;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Blocked convolution kernels (packed weights [ob][tap][8] -> 0.0 ULP vs reference)
-// ---------------------------------------------------------------------------------------------
+// Taps of a bilinear resampling along one axis: out[d] = (1 - l[d]) * in[i0[d]] + l[d] * in[i1[d]].
+struct AxisTaps {
+  std::vector<int> i0, i1;
+  std::vector<float> l;
+};
 
-constexpr int kStripW = 64;
-
-// 1x1 GEMM strip: acc[M][len] += w_packed[ic0..ic1][M] * in[ic][xs..xe] (row-major planes).
-// w_ob points to &packed[(ob * cin + 0) * 8] (stride 8 per ic).
-#if JKP_CPU_AVX2
-constexpr int kIcBlk = 32;
-__attribute__((target("avx2"))) void gemm1x1_strip8_avx2(const float* const* in_rows, int cin, int xs, int len,
-                                                         const float* w_ob, const float* bias8, float* out_ptrs[8],
-                                                         int rem, Act act) {
-  alignas(32) float acc[8][kStripW];
-  for (int t = 0; t < rem; ++t) {
-    const float b = bias8 ? bias8[t] : 0.0f;
-    for (int i = 0; i < len; ++i) acc[t][i] = b;
+// align_corners = true.
+inline AxisTaps upsample_taps(int in, int out) {
+  AxisTaps t;
+  t.i0.resize(out), t.i1.resize(out), t.l.resize(out);
+  const float s = upsample_ratio(in, out);
+  for (int d = 0; d < out; ++d) {
+    const float src = s * static_cast<float>(d);
+    t.i0[d] = std::min(static_cast<int>(src), in - 1);
+    t.i1[d] = t.i0[d] + (t.i0[d] < in - 1 ? 1 : 0);
+    t.l[d] = src - static_cast<float>(t.i0[d]);
   }
-  const int len8 = len & ~7;
-  for (int ic0 = 0; ic0 < cin; ic0 += kIcBlk) {
-    const int ic1 = std::min(ic0 + kIcBlk, cin);
-    for (int xi = 0; xi < len8; xi += 8) {
-      __m256 a0 = _mm256_load_ps(&acc[0][xi]);
-      __m256 a1 = _mm256_load_ps(&acc[1][xi]);
-      __m256 a2 = _mm256_load_ps(&acc[2][xi]);
-      __m256 a3 = _mm256_load_ps(&acc[3][xi]);
-      __m256 a4 = _mm256_load_ps(&acc[4][xi]);
-      __m256 a5 = _mm256_load_ps(&acc[5][xi]);
-      __m256 a6 = _mm256_load_ps(&acc[6][xi]);
-      __m256 a7 = _mm256_load_ps(&acc[7][xi]);
-      const float* wp = w_ob + static_cast<size_t>(ic0) * 8;
-      for (int ic = ic0; ic < ic1; ++ic, wp += 8) {
-        const __m256 v = _mm256_loadu_ps(in_rows[ic] + xs + xi);
-        a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(wp[0]), v));
-        a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(wp[1]), v));
-        a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(wp[2]), v));
-        a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(wp[3]), v));
-        a4 = _mm256_add_ps(a4, _mm256_mul_ps(_mm256_set1_ps(wp[4]), v));
-        a5 = _mm256_add_ps(a5, _mm256_mul_ps(_mm256_set1_ps(wp[5]), v));
-        a6 = _mm256_add_ps(a6, _mm256_mul_ps(_mm256_set1_ps(wp[6]), v));
-        a7 = _mm256_add_ps(a7, _mm256_mul_ps(_mm256_set1_ps(wp[7]), v));
-      }
-      _mm256_store_ps(&acc[0][xi], a0);
-      _mm256_store_ps(&acc[1][xi], a1);
-      _mm256_store_ps(&acc[2][xi], a2);
-      _mm256_store_ps(&acc[3][xi], a3);
-      _mm256_store_ps(&acc[4][xi], a4);
-      _mm256_store_ps(&acc[5][xi], a5);
-      _mm256_store_ps(&acc[6][xi], a6);
-      _mm256_store_ps(&acc[7][xi], a7);
-    }
-    if (len8 < len) {
-      const float* wp = w_ob + static_cast<size_t>(ic0) * 8;
-      for (int ic = ic0; ic < ic1; ++ic, wp += 8) {
-        const float* in = in_rows[ic] + xs;
-        for (int xi = len8; xi < len; ++xi) {
-          const float v = in[xi];
-          for (int t = 0; t < rem; ++t) acc[t][xi] += wp[t] * v;
-        }
-      }
-    }
-  }
-  for (int t = 0; t < rem; ++t) {
-    activate_avx2(acc[t], len, act);
-    std::memcpy(out_ptrs[t] + xs, acc[t], static_cast<size_t>(len) * sizeof(float));
-  }
+  return t;
 }
 
-__attribute__((target("avx2"))) void gemm1x1_strip4_avx2(const float* const* in_rows, int cin, int xs, int len,
-                                                         const float* w_ob, const float* bias4, float* out_ptrs[4],
-                                                         int rem, Act act) {
-  alignas(32) float acc[4][kStripW];
-  for (int t = 0; t < rem; ++t) {
-    const float b = bias4 ? bias4[t] : 0.0f;
-    for (int i = 0; i < len; ++i) acc[t][i] = b;
+// align_corners = false.
+inline AxisTaps resize_taps(int in, int out) {
+  AxisTaps t;
+  t.i0.resize(out), t.i1.resize(out), t.l.resize(out);
+  const float scale = static_cast<float>(in) / static_cast<float>(out);
+  for (int d = 0; d < out; ++d) {
+    const float src = std::max(scale * (static_cast<float>(d) + 0.5f) - 0.5f, 0.0f);
+    t.i0[d] = std::min(static_cast<int>(src), in - 1);
+    t.i1[d] = t.i0[d] + (t.i0[d] < in - 1 ? 1 : 0);
+    t.l[d] = std::min(std::max(src - static_cast<float>(t.i0[d]), 0.0f), 1.0f);
   }
-  const int len16 = len & ~15;
-  const int len8 = len & ~7;
-  for (int ic0 = 0; ic0 < cin; ic0 += kIcBlk) {
-    const int ic1 = std::min(ic0 + kIcBlk, cin);
-    for (int xi = 0; xi < len16; xi += 16) {
-      __m256 a00 = _mm256_load_ps(&acc[0][xi]), a01 = _mm256_load_ps(&acc[0][xi + 8]);
-      __m256 a10 = _mm256_load_ps(&acc[1][xi]), a11 = _mm256_load_ps(&acc[1][xi + 8]);
-      __m256 a20 = _mm256_load_ps(&acc[2][xi]), a21 = _mm256_load_ps(&acc[2][xi + 8]);
-      __m256 a30 = _mm256_load_ps(&acc[3][xi]), a31 = _mm256_load_ps(&acc[3][xi + 8]);
-      const float* wp = w_ob + static_cast<size_t>(ic0) * 8;
-      for (int ic = ic0; ic < ic1; ++ic, wp += 8) {
-        const __m256 v0 = _mm256_loadu_ps(in_rows[ic] + xs + xi);
-        const __m256 v1 = _mm256_loadu_ps(in_rows[ic] + xs + xi + 8);
-        const __m256 w0 = _mm256_set1_ps(wp[0]);
-        a00 = _mm256_add_ps(a00, _mm256_mul_ps(w0, v0));
-        a01 = _mm256_add_ps(a01, _mm256_mul_ps(w0, v1));
-        const __m256 w1 = _mm256_set1_ps(wp[1]);
-        a10 = _mm256_add_ps(a10, _mm256_mul_ps(w1, v0));
-        a11 = _mm256_add_ps(a11, _mm256_mul_ps(w1, v1));
-        const __m256 w2 = _mm256_set1_ps(wp[2]);
-        a20 = _mm256_add_ps(a20, _mm256_mul_ps(w2, v0));
-        a21 = _mm256_add_ps(a21, _mm256_mul_ps(w2, v1));
-        const __m256 w3 = _mm256_set1_ps(wp[3]);
-        a30 = _mm256_add_ps(a30, _mm256_mul_ps(w3, v0));
-        a31 = _mm256_add_ps(a31, _mm256_mul_ps(w3, v1));
-      }
-      _mm256_store_ps(&acc[0][xi], a00), _mm256_store_ps(&acc[0][xi + 8], a01);
-      _mm256_store_ps(&acc[1][xi], a10), _mm256_store_ps(&acc[1][xi + 8], a11);
-      _mm256_store_ps(&acc[2][xi], a20), _mm256_store_ps(&acc[2][xi + 8], a21);
-      _mm256_store_ps(&acc[3][xi], a30), _mm256_store_ps(&acc[3][xi + 8], a31);
-    }
-    if (len8 > len16) {
-      const int xi = len16;
-      __m256 a0 = _mm256_load_ps(&acc[0][xi]), a1 = _mm256_load_ps(&acc[1][xi]);
-      __m256 a2 = _mm256_load_ps(&acc[2][xi]), a3 = _mm256_load_ps(&acc[3][xi]);
-      const float* wp = w_ob + static_cast<size_t>(ic0) * 8;
-      for (int ic = ic0; ic < ic1; ++ic, wp += 8) {
-        const __m256 v = _mm256_loadu_ps(in_rows[ic] + xs + xi);
-        a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(wp[0]), v));
-        a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(wp[1]), v));
-        a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(wp[2]), v));
-        a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(wp[3]), v));
-      }
-      _mm256_store_ps(&acc[0][xi], a0), _mm256_store_ps(&acc[1][xi], a1);
-      _mm256_store_ps(&acc[2][xi], a2), _mm256_store_ps(&acc[3][xi], a3);
-    }
-    if (len8 < len) {
-      const float* wp = w_ob + static_cast<size_t>(ic0) * 8;
-      for (int ic = ic0; ic < ic1; ++ic, wp += 8) {
-        const float* in = in_rows[ic] + xs;
-        for (int xi = len8; xi < len; ++xi) {
-          const float v = in[xi];
-          for (int t = 0; t < rem; ++t) acc[t][xi] += wp[t] * v;
-        }
-      }
-    }
-  }
-  for (int t = 0; t < rem; ++t) {
-    activate_avx2(acc[t], len, act);
-    std::memcpy(out_ptrs[t] + xs, acc[t], static_cast<size_t>(len) * sizeof(float));
-  }
+  return t;
 }
 
-// KxK (K = 3 or 5) interior strip [xs, xs + len) where xs >= pad and xs + len <= w - pad.
-// y_rows[ky] is the source row index in [0, h - 1], or -1 for out-of-bounds zero padding.
-template <int K>
-__attribute__((target("avx2"))) void conv_kxk_strip8_avx2(const float* x_data, size_t plane, int cin, int w,
-                                                          const int y_rows[K], int xs, int len, const float* w_ob,
-                                                          const float* bias8, float* out_ptrs[8], int rem, Act act) {
-  constexpr int pad = K / 2;
-  constexpr int kk = K * K;
-  alignas(32) float acc[8][kStripW];
-  for (int t = 0; t < rem; ++t) {
-    const float b = bias8 ? bias8[t] : 0.0f;
-    for (int i = 0; i < len; ++i) acc[t][i] = b;
+// Rows of a set of planes resampled along x, for output rows visited in order: each input row is resampled
+// once and kept while the output rows between it and the next one are made.
+class ResampledRows {
+ public:
+  ResampledRows(const CpuKernels& k, const float* planes, int c, int h, int w, const AxisTaps& tx, const AxisTaps& ty)
+      : k_(k), planes_(planes), c_(c), h_(h), w_(w), ow_(static_cast<int>(tx.l.size())), tx_(tx), ty_(ty) {
+    for (auto& b : buf_) b.resize(static_cast<size_t>(c) * ow_ + kOverread);
   }
-  const int len8 = len & ~7;
-  for (int ic0 = 0; ic0 < cin; ic0 += kIcBlk) {
-    const int ic1 = std::min(ic0 + kIcBlk, cin);
-    for (int xi = 0; xi < len8; xi += 8) {
-      __m256 a0 = _mm256_load_ps(&acc[0][xi]);
-      __m256 a1 = _mm256_load_ps(&acc[1][xi]);
-      __m256 a2 = _mm256_load_ps(&acc[2][xi]);
-      __m256 a3 = _mm256_load_ps(&acc[3][xi]);
-      __m256 a4 = _mm256_load_ps(&acc[4][xi]);
-      __m256 a5 = _mm256_load_ps(&acc[5][xi]);
-      __m256 a6 = _mm256_load_ps(&acc[6][xi]);
-      __m256 a7 = _mm256_load_ps(&acc[7][xi]);
-      const int base_x = xs + xi - pad;
-      for (int ic = ic0; ic < ic1; ++ic) {
-        const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-        const float* wic = w_ob + static_cast<size_t>(ic) * kk * 8;
-        for (int ky = 0; ky < K; ++ky) {
-          const int sy = y_rows[ky];
-          if (sy < 0) continue;
-          const float* row = in_plane + static_cast<size_t>(sy) * w + base_x;
-          const float* wp = wic + static_cast<size_t>(ky) * K * 8;
-          for (int kx = 0; kx < K; ++kx, wp += 8) {
-            const __m256 v = _mm256_loadu_ps(row + kx);
-            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(wp[0]), v));
-            a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(wp[1]), v));
-            a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(wp[2]), v));
-            a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(wp[3]), v));
-            a4 = _mm256_add_ps(a4, _mm256_mul_ps(_mm256_set1_ps(wp[4]), v));
-            a5 = _mm256_add_ps(a5, _mm256_mul_ps(_mm256_set1_ps(wp[5]), v));
-            a6 = _mm256_add_ps(a6, _mm256_mul_ps(_mm256_set1_ps(wp[6]), v));
-            a7 = _mm256_add_ps(a7, _mm256_mul_ps(_mm256_set1_ps(wp[7]), v));
-          }
-        }
-      }
-      _mm256_store_ps(&acc[0][xi], a0);
-      _mm256_store_ps(&acc[1][xi], a1);
-      _mm256_store_ps(&acc[2][xi], a2);
-      _mm256_store_ps(&acc[3][xi], a3);
-      _mm256_store_ps(&acc[4][xi], a4);
-      _mm256_store_ps(&acc[5][xi], a5);
-      _mm256_store_ps(&acc[6][xi], a6);
-      _mm256_store_ps(&acc[7][xi], a7);
-    }
-    if (len8 < len) {
-      for (int ic = ic0; ic < ic1; ++ic) {
-        const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-        const float* wic = w_ob + static_cast<size_t>(ic) * kk * 8;
-        for (int ky = 0; ky < K; ++ky) {
-          const int sy = y_rows[ky];
-          if (sy < 0) continue;
-          const float* row = in_plane + static_cast<size_t>(sy) * w + xs - pad;
-          const float* wp = wic + static_cast<size_t>(ky) * K * 8;
-          for (int kx = 0; kx < K; ++kx, wp += 8) {
-            for (int xi = len8; xi < len; ++xi) {
-              const float v = row[xi + kx];
-              for (int t = 0; t < rem; ++t) acc[t][xi] += wp[t] * v;
-            }
-          }
-        }
-      }
-    }
+  // Selects output row y.
+  void seek(int y) {
+    const int a = ty_.i0[y], b = ty_.i1[y];
+    if (at_[1] == a) std::swap(at_[0], at_[1]), buf_[0].swap(buf_[1]);
+    if (at_[0] != a) fill(0, a);
+    if (b != a && at_[1] != b) fill(1, b);
+    second_ = b != a ? 1 : 0;
+    h1_ = ty_.l[y], h0_ = 1.0f - h1_;
   }
-  for (int t = 0; t < rem; ++t) {
-    activate_avx2(acc[t], len, act);
-    std::memcpy(out_ptrs[t] + xs, acc[t], static_cast<size_t>(len) * sizeof(float));
-  }
-}
-
-template <int K>
-__attribute__((target("avx2"))) void conv_kxk_strip4_avx2(const float* x_data, size_t plane, int cin, int w,
-                                                          const int y_rows[K], int xs, int len, const float* w_ob,
-                                                          const float* bias4, float* out_ptrs[4], int rem, Act act) {
-  constexpr int pad = K / 2;
-  constexpr int kk = K * K;
-  alignas(32) float acc[4][kStripW];
-  for (int t = 0; t < rem; ++t) {
-    const float b = bias4 ? bias4[t] : 0.0f;
-    for (int i = 0; i < len; ++i) acc[t][i] = b;
-  }
-  const int len16 = len & ~15;
-  const int len8 = len & ~7;
-  for (int ic0 = 0; ic0 < cin; ic0 += kIcBlk) {
-    const int ic1 = std::min(ic0 + kIcBlk, cin);
-    for (int xi = 0; xi < len16; xi += 16) {
-      __m256 a00 = _mm256_load_ps(&acc[0][xi]), a01 = _mm256_load_ps(&acc[0][xi + 8]);
-      __m256 a10 = _mm256_load_ps(&acc[1][xi]), a11 = _mm256_load_ps(&acc[1][xi + 8]);
-      __m256 a20 = _mm256_load_ps(&acc[2][xi]), a21 = _mm256_load_ps(&acc[2][xi + 8]);
-      __m256 a30 = _mm256_load_ps(&acc[3][xi]), a31 = _mm256_load_ps(&acc[3][xi + 8]);
-      const int base_x = xs + xi - pad;
-      for (int ic = ic0; ic < ic1; ++ic) {
-        const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-        const float* wic = w_ob + static_cast<size_t>(ic) * kk * 8;
-        for (int ky = 0; ky < K; ++ky) {
-          const int sy = y_rows[ky];
-          if (sy < 0) continue;
-          const float* row = in_plane + static_cast<size_t>(sy) * w + base_x;
-          const float* wp = wic + static_cast<size_t>(ky) * K * 8;
-          for (int kx = 0; kx < K; ++kx, wp += 8) {
-            const __m256 v0 = _mm256_loadu_ps(row + kx);
-            const __m256 v1 = _mm256_loadu_ps(row + kx + 8);
-            const __m256 w0 = _mm256_set1_ps(wp[0]);
-            a00 = _mm256_add_ps(a00, _mm256_mul_ps(w0, v0));
-            a01 = _mm256_add_ps(a01, _mm256_mul_ps(w0, v1));
-            const __m256 w1 = _mm256_set1_ps(wp[1]);
-            a10 = _mm256_add_ps(a10, _mm256_mul_ps(w1, v0));
-            a11 = _mm256_add_ps(a11, _mm256_mul_ps(w1, v1));
-            const __m256 w2 = _mm256_set1_ps(wp[2]);
-            a20 = _mm256_add_ps(a20, _mm256_mul_ps(w2, v0));
-            a21 = _mm256_add_ps(a21, _mm256_mul_ps(w2, v1));
-            const __m256 w3 = _mm256_set1_ps(wp[3]);
-            a30 = _mm256_add_ps(a30, _mm256_mul_ps(w3, v0));
-            a31 = _mm256_add_ps(a31, _mm256_mul_ps(w3, v1));
-          }
-        }
-      }
-      _mm256_store_ps(&acc[0][xi], a00), _mm256_store_ps(&acc[0][xi + 8], a01);
-      _mm256_store_ps(&acc[1][xi], a10), _mm256_store_ps(&acc[1][xi + 8], a11);
-      _mm256_store_ps(&acc[2][xi], a20), _mm256_store_ps(&acc[2][xi + 8], a21);
-      _mm256_store_ps(&acc[3][xi], a30), _mm256_store_ps(&acc[3][xi + 8], a31);
-    }
-    if (len8 > len16) {
-      const int xi = len16;
-      __m256 a0 = _mm256_load_ps(&acc[0][xi]), a1 = _mm256_load_ps(&acc[1][xi]);
-      __m256 a2 = _mm256_load_ps(&acc[2][xi]), a3 = _mm256_load_ps(&acc[3][xi]);
-      const int base_x = xs + xi - pad;
-      for (int ic = ic0; ic < ic1; ++ic) {
-        const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-        const float* wic = w_ob + static_cast<size_t>(ic) * kk * 8;
-        for (int ky = 0; ky < K; ++ky) {
-          const int sy = y_rows[ky];
-          if (sy < 0) continue;
-          const float* row = in_plane + static_cast<size_t>(sy) * w + base_x;
-          const float* wp = wic + static_cast<size_t>(ky) * K * 8;
-          for (int kx = 0; kx < K; ++kx, wp += 8) {
-            const __m256 v = _mm256_loadu_ps(row + kx);
-            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(wp[0]), v));
-            a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(wp[1]), v));
-            a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(wp[2]), v));
-            a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(wp[3]), v));
-          }
-        }
-      }
-      _mm256_store_ps(&acc[0][xi], a0), _mm256_store_ps(&acc[1][xi], a1);
-      _mm256_store_ps(&acc[2][xi], a2), _mm256_store_ps(&acc[3][xi], a3);
-    }
-    if (len8 < len) {
-      for (int ic = ic0; ic < ic1; ++ic) {
-        const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-        const float* wic = w_ob + static_cast<size_t>(ic) * kk * 8;
-        for (int ky = 0; ky < K; ++ky) {
-          const int sy = y_rows[ky];
-          if (sy < 0) continue;
-          const float* row = in_plane + static_cast<size_t>(sy) * w + xs - pad;
-          const float* wp = wic + static_cast<size_t>(ky) * K * 8;
-          for (int kx = 0; kx < K; ++kx, wp += 8) {
-            for (int xi = len8; xi < len; ++xi) {
-              const float v = row[xi + kx];
-              for (int t = 0; t < rem; ++t) acc[t][xi] += wp[t] * v;
-            }
-          }
-        }
-      }
-    }
-  }
-  for (int t = 0; t < rem; ++t) {
-    activate_avx2(acc[t], len, act);
-    std::memcpy(out_ptrs[t] + xs, acc[t], static_cast<size_t>(len) * sizeof(float));
-  }
-}
-
-// Stride-2 3x3 interior strip [xs, xs + len) where 2*xs - 1 >= 0 and 2*(xs + len - 1) + 1 < w.
-__attribute__((target("avx2"))) void conv3x3_s2_strip8_avx2(const float* x_data, size_t plane, int cin, int w,
-                                                            const int y_rows[3], int xs, int len, const float* w_ob,
-                                                            const float* bias8, float* out_ptrs[8], int rem, Act act) {
-  alignas(32) float acc[8][kStripW];
-  for (int t = 0; t < rem; ++t) {
-    const float b = bias8 ? bias8[t] : 0.0f;
-    for (int i = 0; i < len; ++i) acc[t][i] = b;
-  }
-  const int len8 = len & ~7;
-  for (int ic0 = 0; ic0 < cin; ic0 += kIcBlk) {
-    const int ic1 = std::min(ic0 + kIcBlk, cin);
-    for (int xi = 0; xi < len8; xi += 8) {
-      __m256 a0 = _mm256_load_ps(&acc[0][xi]);
-      __m256 a1 = _mm256_load_ps(&acc[1][xi]);
-      __m256 a2 = _mm256_load_ps(&acc[2][xi]);
-      __m256 a3 = _mm256_load_ps(&acc[3][xi]);
-      __m256 a4 = _mm256_load_ps(&acc[4][xi]);
-      __m256 a5 = _mm256_load_ps(&acc[5][xi]);
-      __m256 a6 = _mm256_load_ps(&acc[6][xi]);
-      __m256 a7 = _mm256_load_ps(&acc[7][xi]);
-      const int base_x = 2 * (xs + xi) - 1;
-      for (int ic = ic0; ic < ic1; ++ic) {
-        const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-        const float* wic = w_ob + static_cast<size_t>(ic) * 9 * 8;
-        for (int ky = 0; ky < 3; ++ky) {
-          const int sy = y_rows[ky];
-          if (sy < 0) continue;
-          const float* row = in_plane + static_cast<size_t>(sy) * w + base_x;
-          const __m256 p0 = _mm256_loadu_ps(row);
-          const __m256 p1 = _mm256_loadu_ps(row + 8);
-          const __m256 p2 = _mm256_loadu_ps(row + 2);
-          const __m256 p3 = _mm256_loadu_ps(row + 10);
-          // Even elements of [p0, p1] -> kx=0; odd elements -> kx=1; even elements of [p2, p3] -> kx=2.
-          const __m256 v0 =
-              _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p0, p1, 0x88)), 0xD8));
-          const __m256 v1 =
-              _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p0, p1, 0xDD)), 0xD8));
-          const __m256 v2 =
-              _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p2, p3, 0x88)), 0xD8));
-          const __m256 vs[3] = {v0, v1, v2};
-          const float* wp = wic + static_cast<size_t>(ky) * 3 * 8;
-          for (int kx = 0; kx < 3; ++kx, wp += 8) {
-            const __m256 v = vs[kx];
-            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(wp[0]), v));
-            a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(wp[1]), v));
-            a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(wp[2]), v));
-            a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(wp[3]), v));
-            a4 = _mm256_add_ps(a4, _mm256_mul_ps(_mm256_set1_ps(wp[4]), v));
-            a5 = _mm256_add_ps(a5, _mm256_mul_ps(_mm256_set1_ps(wp[5]), v));
-            a6 = _mm256_add_ps(a6, _mm256_mul_ps(_mm256_set1_ps(wp[6]), v));
-            a7 = _mm256_add_ps(a7, _mm256_mul_ps(_mm256_set1_ps(wp[7]), v));
-          }
-        }
-      }
-      _mm256_store_ps(&acc[0][xi], a0);
-      _mm256_store_ps(&acc[1][xi], a1);
-      _mm256_store_ps(&acc[2][xi], a2);
-      _mm256_store_ps(&acc[3][xi], a3);
-      _mm256_store_ps(&acc[4][xi], a4);
-      _mm256_store_ps(&acc[5][xi], a5);
-      _mm256_store_ps(&acc[6][xi], a6);
-      _mm256_store_ps(&acc[7][xi], a7);
-    }
-    if (len8 < len) {
-      for (int ic = ic0; ic < ic1; ++ic) {
-        const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-        const float* wic = w_ob + static_cast<size_t>(ic) * 9 * 8;
-        for (int ky = 0; ky < 3; ++ky) {
-          const int sy = y_rows[ky];
-          if (sy < 0) continue;
-          const float* row = in_plane + static_cast<size_t>(sy) * w;
-          const float* wp = wic + static_cast<size_t>(ky) * 3 * 8;
-          for (int kx = 0; kx < 3; ++kx, wp += 8) {
-            for (int xi = len8; xi < len; ++xi) {
-              const float v = row[2 * (xs + xi) + kx - 1];
-              for (int t = 0; t < rem; ++t) acc[t][xi] += wp[t] * v;
-            }
-          }
-        }
-      }
-    }
-  }
-  for (int t = 0; t < rem; ++t) {
-    activate_avx2(acc[t], len, act);
-    std::memcpy(out_ptrs[t] + xs, acc[t], static_cast<size_t>(len) * sizeof(float));
-  }
-}
-
-// AVX2 packed-input multi-block 3x3 strip: packs 16 input channels x 3 rows into L1 once,
-// then reuses that L1 tile across up to 8 output blocks (64 output channels), eliminating DRAM
-// re-reads and L1 dTLB thrashing on wide convolutions (e.g., 128->64, 64->32, 32->32, 64->64).
-__attribute__((target("avx2"))) void conv3x3_strip_multiblock_avx2(
-    const float* x_data, size_t plane, int cin, int cout, int w, const int y_rows[3], int xs, int len,
-    const float* w_packed, const float* bias, float* const* out_row_ptrs, int ob0, int nblocks, Act act) {
-  constexpr int kIcTile = 16;
-  constexpr int kRowPitch = kStripW + 4;  // >= len + 2, multiple of 4
-  alignas(32) float acc[8][8][kStripW];   // up to 8 blocks x 8 channels x 64 pixels = 16 KB
-  alignas(32) float in_buf[kIcTile][3][kRowPitch];
-
-  for (int b = 0; b < nblocks; ++b) {
-    const int oc0 = (ob0 + b) * 8;
-    const int rem = std::min(8, cout - oc0);
-    for (int t = 0; t < rem; ++t) {
-      const float bv = bias ? bias[oc0 + t] : 0.0f;
-      for (int i = 0; i < len; ++i) acc[b][t][i] = bv;
-    }
+  // dst[0..n) = (or += ) columns [x, x + n) of channel c in the selected row.
+  void row(int c, int x, int n, float* dst, bool accumulate) const {
+    const size_t at = static_cast<size_t>(c) * ow_ + x;
+    k_.lerp_y(dst, buf_[0].data() + at, buf_[second_].data() + at, h0_, h1_, n, accumulate);
   }
 
-  const int len8 = len & ~7;
-  const int copy_n = len + 2;
-  for (int ic0 = 0; ic0 < cin; ic0 += kIcTile) {
-    const int ic_cnt = std::min(kIcTile, cin - ic0);
-    // Cooperative L1 pack of [ic_cnt][3][len + 2]
-    for (int ic = 0; ic < ic_cnt; ++ic) {
-      const float* in_plane = x_data + static_cast<size_t>(ic0 + ic) * plane;
-      for (int ky = 0; ky < 3; ++ky) {
-        const int sy = y_rows[ky];
-        if (sy >= 0)
-          std::memcpy(in_buf[ic][ky], in_plane + static_cast<size_t>(sy) * w + xs - 1,
-                      static_cast<size_t>(copy_n) * sizeof(float));
-      }
-    }
-
-    for (int b = 0; b < nblocks; ++b) {
-      const int oc0 = (ob0 + b) * 8;
-      const int rem = std::min(8, cout - oc0);
-      const float* w_ob = w_packed + (static_cast<size_t>(ob0 + b) * cin + ic0) * 9 * 8;
-      for (int xi = 0; xi < len8; xi += 8) {
-        __m256 a0 = _mm256_load_ps(&acc[b][0][xi]);
-        __m256 a1 = _mm256_load_ps(&acc[b][1][xi]);
-        __m256 a2 = _mm256_load_ps(&acc[b][2][xi]);
-        __m256 a3 = _mm256_load_ps(&acc[b][3][xi]);
-        __m256 a4 = _mm256_load_ps(&acc[b][4][xi]);
-        __m256 a5 = _mm256_load_ps(&acc[b][5][xi]);
-        __m256 a6 = _mm256_load_ps(&acc[b][6][xi]);
-        __m256 a7 = _mm256_load_ps(&acc[b][7][xi]);
-        const float* wic = w_ob;
-        for (int ic = 0; ic < ic_cnt; ++ic, wic += 72) {
-          for (int ky = 0; ky < 3; ++ky) {
-            if (y_rows[ky] < 0) continue;
-            const float* row = in_buf[ic][ky] + xi;
-            const float* wp = wic + ky * 24;
-            for (int kx = 0; kx < 3; ++kx, wp += 8) {
-              const __m256 v = _mm256_loadu_ps(row + kx);
-              a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(wp[0]), v));
-              a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(wp[1]), v));
-              a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(wp[2]), v));
-              a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(wp[3]), v));
-              a4 = _mm256_add_ps(a4, _mm256_mul_ps(_mm256_set1_ps(wp[4]), v));
-              a5 = _mm256_add_ps(a5, _mm256_mul_ps(_mm256_set1_ps(wp[5]), v));
-              a6 = _mm256_add_ps(a6, _mm256_mul_ps(_mm256_set1_ps(wp[6]), v));
-              a7 = _mm256_add_ps(a7, _mm256_mul_ps(_mm256_set1_ps(wp[7]), v));
-            }
-          }
-        }
-        _mm256_store_ps(&acc[b][0][xi], a0);
-        _mm256_store_ps(&acc[b][1][xi], a1);
-        _mm256_store_ps(&acc[b][2][xi], a2);
-        _mm256_store_ps(&acc[b][3][xi], a3);
-        _mm256_store_ps(&acc[b][4][xi], a4);
-        _mm256_store_ps(&acc[b][5][xi], a5);
-        _mm256_store_ps(&acc[b][6][xi], a6);
-        _mm256_store_ps(&acc[b][7][xi], a7);
-      }
-      if (len8 < len) {
-        const float* wic = w_ob;
-        for (int ic = 0; ic < ic_cnt; ++ic, wic += 72) {
-          for (int ky = 0; ky < 3; ++ky) {
-            if (y_rows[ky] < 0) continue;
-            const float* row = in_buf[ic][ky];
-            const float* wp = wic + ky * 24;
-            for (int kx = 0; kx < 3; ++kx, wp += 8) {
-              for (int xi = len8; xi < len; ++xi) {
-                const float v = row[xi + kx];
-                for (int t = 0; t < rem; ++t) acc[b][t][xi] += wp[t] * v;
-              }
-            }
-          }
-        }
-      }
-    }
+ private:
+  void fill(int slot, int y) {
+    for (int c = 0; c < c_; ++c)
+      k_.lerp_x(buf_[slot].data() + static_cast<size_t>(c) * ow_,
+                planes_ + (static_cast<size_t>(c) * h_ + y) * w_, tx_.i0.data(), tx_.i1.data(), tx_.l.data(), ow_);
+    at_[slot] = y;
   }
 
-  for (int b = 0; b < nblocks; ++b) {
-    const int oc0 = (ob0 + b) * 8;
-    const int rem = std::min(8, cout - oc0);
-    for (int t = 0; t < rem; ++t) {
-      activate_avx2(acc[b][t], len, act);
-      std::memcpy(out_row_ptrs[oc0 + t] + xs, acc[b][t], static_cast<size_t>(len) * sizeof(float));
-    }
-  }
-}
-
-// AVX2 matrix-vector multiply using packed weights [blocks][taps][8]: out[0..cout) = W * x + bias.
-__attribute__((target("avx2"))) void matvec_packed8_avx2(const float* x, int taps, const float* w_packed,
-                                                         const float* bias, int cout, float* out) {
-  const int blocks = (cout + 7) / 8;
-  for (int ob = 0; ob < blocks; ++ob) {
-    const int oc0 = ob * 8, rem = std::min(8, cout - oc0);
-    __m256 acc = _mm256_setzero_ps();
-    const float* wp = w_packed + static_cast<size_t>(ob) * taps * 8;
-    for (int t = 0; t < taps; ++t, wp += 8)
-      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(wp), _mm256_set1_ps(x[t])));
-    alignas(32) float tmp[8];
-    _mm256_store_ps(tmp, acc);
-    for (int q = 0; q < rem; ++q) out[oc0 + q] = tmp[q] + (bias ? bias[oc0 + q] : 0.0f);
-  }
-}
-
-// AVX2 descriptor aggregation: d[0..dim) += sum_{k=0..mc-1} feat_k * agg_w[k * dim .. (k+1)*dim),
-// keeping chunks of 64 floats in 8 YMM registers across all k.
-__attribute__((target("avx2"))) void aggregate_avx2(const float* feat_t, int M, int c, const float* agg_w, int dim,
-                                                    float* d) {
-  int j = 0;
-  for (; j + 64 <= dim; j += 64) {
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-    __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps(), a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
-    for (int m = 0; m < M; ++m) {
-      for (int ch = 0; ch < c; ++ch) {
-        const __m256 vf = _mm256_set1_ps(feat_t[static_cast<size_t>(ch) * M + m]);
-        const float* wp = agg_w + (static_cast<size_t>(m) * c + ch) * dim + j;
-        a0 = _mm256_add_ps(a0, _mm256_mul_ps(vf, _mm256_loadu_ps(wp)));
-        a1 = _mm256_add_ps(a1, _mm256_mul_ps(vf, _mm256_loadu_ps(wp + 8)));
-        a2 = _mm256_add_ps(a2, _mm256_mul_ps(vf, _mm256_loadu_ps(wp + 16)));
-        a3 = _mm256_add_ps(a3, _mm256_mul_ps(vf, _mm256_loadu_ps(wp + 24)));
-        a4 = _mm256_add_ps(a4, _mm256_mul_ps(vf, _mm256_loadu_ps(wp + 32)));
-        a5 = _mm256_add_ps(a5, _mm256_mul_ps(vf, _mm256_loadu_ps(wp + 40)));
-        a6 = _mm256_add_ps(a6, _mm256_mul_ps(vf, _mm256_loadu_ps(wp + 48)));
-        a7 = _mm256_add_ps(a7, _mm256_mul_ps(vf, _mm256_loadu_ps(wp + 56)));
-      }
-    }
-    _mm256_storeu_ps(d + j, a0);
-    _mm256_storeu_ps(d + j + 8, a1);
-    _mm256_storeu_ps(d + j + 16, a2);
-    _mm256_storeu_ps(d + j + 24, a3);
-    _mm256_storeu_ps(d + j + 32, a4);
-    _mm256_storeu_ps(d + j + 40, a5);
-    _mm256_storeu_ps(d + j + 48, a6);
-    _mm256_storeu_ps(d + j + 56, a7);
-  }
-  for (; j < dim; ++j) {
-    float acc = 0;
-    for (int m = 0; m < M; ++m)
-      for (int ch = 0; ch < c; ++ch)
-        acc += feat_t[static_cast<size_t>(ch) * M + m] * agg_w[(static_cast<size_t>(m) * c + ch) * dim + j];
-    d[j] = acc;
-  }
-}
-
-// AVX2 axpy for descriptor aggregation (y[0..n) += a * x[0..n)).
-__attribute__((target("avx2"))) void axpy_avx2(float a, const float* x, float* y, int n) {
-  const __m256 va = _mm256_set1_ps(a);
-  int i = 0;
-  for (; i + 32 <= n; i += 32) {
-    _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(y + i), _mm256_mul_ps(va, _mm256_loadu_ps(x + i))));
-    _mm256_storeu_ps(y + i + 8, _mm256_add_ps(_mm256_loadu_ps(y + i + 8), _mm256_mul_ps(va, _mm256_loadu_ps(x + i + 8))));
-    _mm256_storeu_ps(y + i + 16, _mm256_add_ps(_mm256_loadu_ps(y + i + 16), _mm256_mul_ps(va, _mm256_loadu_ps(x + i + 16))));
-    _mm256_storeu_ps(y + i + 24, _mm256_add_ps(_mm256_loadu_ps(y + i + 24), _mm256_mul_ps(va, _mm256_loadu_ps(x + i + 24))));
-  }
-  for (; i + 8 <= n; i += 8)
-    _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(y + i), _mm256_mul_ps(va, _mm256_loadu_ps(x + i))));
-  for (; i < n; ++i) y[i] += a * x[i];
-}
-#endif
-
-// Portable fallback blocked strip kernels (4-wide/8-wide unrolled for auto-vectorization on ARM/SSE/WASM).
-void gemm1x1_strip_portable(const float* const* in_rows, int cin, int xs, int len, const float* w_ob,
-                            const float* bias8, float* out_ptrs[8], int rem, Act act) {
-  alignas(32) float acc[8][kStripW];
-  for (int t = 0; t < rem; ++t) {
-    const float b = bias8 ? bias8[t] : 0.0f;
-    for (int i = 0; i < len; ++i) acc[t][i] = b;
-  }
-  for (int ic = 0; ic < cin; ++ic) {
-    const float* in = in_rows[ic] + xs;
-    const float* wp = w_ob + static_cast<size_t>(ic) * 8;
-    for (int t = 0; t < rem; ++t) {
-      const float wv = wp[t];
-      float* a = acc[t];
-      for (int i = 0; i < len; ++i) a[i] += wv * in[i];
-    }
-  }
-  for (int t = 0; t < rem; ++t) {
-    activate_scalar(acc[t], len, act);
-    std::memcpy(out_ptrs[t] + xs, acc[t], static_cast<size_t>(len) * sizeof(float));
-  }
-}
-
-template <int K>
-void conv_kxk_strip_portable(const float* x_data, size_t plane, int cin, int w, const int y_rows[K], int xs, int len,
-                             const float* w_ob, const float* bias8, float* out_ptrs[8], int rem, Act act) {
-  constexpr int pad = K / 2;
-  constexpr int kk = K * K;
-  alignas(32) float acc[8][kStripW];
-  for (int t = 0; t < rem; ++t) {
-    const float b = bias8 ? bias8[t] : 0.0f;
-    for (int i = 0; i < len; ++i) acc[t][i] = b;
-  }
-  for (int ic = 0; ic < cin; ++ic) {
-    const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-    const float* wic = w_ob + static_cast<size_t>(ic) * kk * 8;
-    for (int ky = 0; ky < K; ++ky) {
-      const int sy = y_rows[ky];
-      if (sy < 0) continue;
-      const float* row = in_plane + static_cast<size_t>(sy) * w + xs - pad;
-      const float* wp = wic + static_cast<size_t>(ky) * K * 8;
-      for (int kx = 0; kx < K; ++kx, wp += 8) {
-        const float* in = row + kx;
-        for (int t = 0; t < rem; ++t) {
-          const float wv = wp[t];
-          float* a = acc[t];
-          for (int i = 0; i < len; ++i) a[i] += wv * in[i];
-        }
-      }
-    }
-  }
-  for (int t = 0; t < rem; ++t) {
-    activate_scalar(acc[t], len, act);
-    std::memcpy(out_ptrs[t] + xs, acc[t], static_cast<size_t>(len) * sizeof(float));
-  }
-}
-
-// Single border pixel for KxK (zero-pad or reflect).
-template <int K, bool Reflect>
-inline void conv_kxk_pixel(const float* x_data, size_t plane, int cin, int w, const int y_rows[K], int x,
-                           const float* w_ob, const float* bias8, float* out_ptrs[8], int rem, Act act) {
-  constexpr int pad = K / 2;
-  constexpr int kk = K * K;
-  float acc[8];
-  for (int t = 0; t < rem; ++t) acc[t] = bias8 ? bias8[t] : 0.0f;
-  int sx_lut[K];
-  for (int kx = 0; kx < K; ++kx) {
-    int sx = x + kx - pad;
-    if constexpr (Reflect) sx_lut[kx] = mirror(sx, w);
-    else sx_lut[kx] = (sx >= 0 && sx < w) ? sx : -1;
-  }
-  for (int ic = 0; ic < cin; ++ic) {
-    const float* in_plane = x_data + static_cast<size_t>(ic) * plane;
-    const float* wic = w_ob + static_cast<size_t>(ic) * kk * 8;
-    for (int ky = 0; ky < K; ++ky) {
-      const int sy = y_rows[ky];
-      if (sy < 0) continue;
-      const float* row = in_plane + static_cast<size_t>(sy) * w;
-      const float* wp = wic + static_cast<size_t>(ky) * K * 8;
-      for (int kx = 0; kx < K; ++kx, wp += 8) {
-        const int sx = sx_lut[kx];
-        if (sx < 0) continue;
-        const float v = row[sx];
-        for (int t = 0; t < rem; ++t) acc[t] += wp[t] * v;
-      }
-    }
-  }
-  activate_scalar(acc, rem, act);
-  for (int t = 0; t < rem; ++t) out_ptrs[t][x] = acc[t];
-}
-
-inline void axpy(float a, const float* x, float* y, int n) {
-#if JKP_CPU_AVX2
-  if (cpu_has_avx2()) {
-    axpy_avx2(a, x, y, n);
-    return;
-  }
-#endif
-  axpy_scalar(a, x, y, n);
-}
+  const CpuKernels& k_;
+  const float* planes_;
+  int c_, h_, w_, ow_;
+  const AxisTaps &tx_, &ty_;
+  std::vector<float> buf_[2];
+  int at_[2] = {-1, -1};
+  int second_ = 0;
+  float h0_ = 1, h1_ = 0;
+};
 
 // Parallel (2r+1)x(2r+1) max filter, window clipped at borders.
-void max_filter(ThreadPool& pool, const float* src, float* tmp, float* dst, int w, int h, int r) {
-  // Horizontal pass
+void max_filter(const CpuKernels& k, ThreadPool& pool, const float* src, float* tmp, float* dst, int w, int h, int r) {
   pool.parallel_for(h, [&](int y0, int y1) {
-    for (int y = y0; y < y1; ++y) {
-      const float* s = src + static_cast<size_t>(y) * w;
-      float* d = tmp + static_cast<size_t>(y) * w;
-      const int x_mid0 = std::min(r, w);
-      const int x_mid1 = std::max(x_mid0, w - r);
-      for (int x = 0; x < x_mid0; ++x) {
-        float m = s[x];
-        for (int k = std::max(0, x - r); k <= std::min(w - 1, x + r); ++k) m = std::max(m, s[k]);
-        d[x] = m;
-      }
-      for (int x = x_mid0; x < x_mid1; ++x) {
-        float m = s[x - r];
-        for (int k = -r + 1; k <= r; ++k) m = std::max(m, s[x + k]);
-        d[x] = m;
-      }
-      for (int x = x_mid1; x < w; ++x) {
-        float m = s[x];
-        for (int k = std::max(0, x - r); k <= std::min(w - 1, x + r); ++k) m = std::max(m, s[k]);
-        d[x] = m;
-      }
-    }
+    for (int y = y0; y < y1; ++y) k.max_row(tmp + static_cast<size_t>(y) * w, src + static_cast<size_t>(y) * w, w, r);
   });
-  // Vertical pass
   pool.parallel_for(h, [&](int y0, int y1) {
+    std::vector<const float*> rows(static_cast<size_t>(2 * r + 1));
     for (int y = y0; y < y1; ++y) {
-      float* d = dst + static_cast<size_t>(y) * w;
-      const int k0 = std::max(0, y - r), k1 = std::min(h - 1, y + r);
-      std::memcpy(d, tmp + static_cast<size_t>(k0) * w, static_cast<size_t>(w) * sizeof(float));
-      for (int k = k0 + 1; k <= k1; ++k) {
-        const float* row = tmp + static_cast<size_t>(k) * w;
-        for (int x = 0; x < w; ++x) d[x] = std::max(d[x], row[x]);
-      }
+      const int a = std::max(0, y - r), b = std::min(h - 1, y + r);
+      for (int j = a; j <= b; ++j) rows[j - a] = tmp + static_cast<size_t>(j) * w;
+      k.max_rows(dst + static_cast<size_t>(y) * w, rows.data(), b - a + 1, w);
     }
   });
 }
@@ -1311,24 +607,20 @@ class CpuOps : public Ops {
   }
 
   TensorPtr conv2d(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
-    const CpuTensor& x = cpu(xp);
-    const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2];
-    if (cin != x.c || weight.shape[3] != k || k % 2 == 0) throw std::runtime_error("conv2d: shape mismatch");
-    if (k == 1 && x.pyramid && !x.pyramid->normalized) {
-      ProfileScope ps(prof_, "conv1x1 %3d->%-3d %4dx%-4d pyramid", cin, cout, x.w, x.h);
-      return conv1x1_pyramid(x, weight, bias, act);
-    }
-    ProfileScope ps(prof_, "conv%dx%d %3d->%-3d %4dx%-4d", k, k, cin, cout, x.w, x.h);
-    return conv2d_impl<false>(x, weight, bias, act);
+    return conv(xp, weight, bias, nullptr, act, false);
   }
 
   TensorPtr conv2d_reflect(const TensorPtr& xp, const Param& weight, const Param* bias, Act act) override {
-    const CpuTensor& x = cpu(xp);
-    const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2], p = k / 2;
-    if (cin != x.c || weight.shape[3] != k || k % 2 == 0) throw std::runtime_error("conv2d_reflect: shape mismatch");
-    if (p >= x.h || p >= x.w) throw std::runtime_error("conv2d_reflect: padding does not fit the tensor");
-    ProfileScope ps(prof_, "conv%dx%d_ref %3d->%-3d %4dx%-4d", k, k, cin, cout, x.w, x.h);
-    return conv2d_impl<true>(x, weight, bias, act);
+    const int p = weight.shape[2] / 2;
+    if (p >= xp->h || p >= xp->w) throw std::runtime_error("conv2d_reflect: padding does not fit the tensor");
+    return conv(xp, weight, bias, nullptr, act, true);
+  }
+
+  TensorPtr conv2d_add(const TensorPtr& xp, const Param& weight, const Param* bias, const TensorPtr& residual,
+                       Act act) override {
+    if (residual->c != weight.shape[0] || residual->h != xp->h || residual->w != xp->w)
+      throw std::runtime_error("conv2d_add: shape mismatch");
+    return conv(xp, weight, bias, &cpu(residual), act, false);
   }
 
   TensorPtr deform_conv2d(const TensorPtr& xp, const Param& offset_weight, const Param& offset_bias,
@@ -1344,19 +636,19 @@ class CpuOps : public Ops {
     CpuPtr out = make(cout, h, w);
     const float* w_packed = pack_weight(weight);
     const int taps = cin * 9;
-    const int blocks = (cout + 7) / 8;
-    const bool avx2 = cpu_has_avx2();
-    (void)avx2;
 
     tp_->parallel_for(h, [&](int y_begin, int y_end) {
-      std::vector<float> col(static_cast<size_t>(taps) * w);
+      std::vector<float> col(static_cast<size_t>(taps) * w + kOverread);
       std::vector<const float*> col_rows(static_cast<size_t>(taps));
       for (int j = 0; j < taps; ++j) col_rows[j] = col.data() + static_cast<size_t>(j) * w;
-      std::vector<int> bi0(w), bi1(w), bi2(w), bi3(w);
-      std::vector<float> bw0(w), bw1(w), bw2(w), bw3(w);
+      std::vector<int> bi[4];
+      std::vector<float> bw[4];
+      for (int j = 0; j < 4; ++j) bi[j].resize(w), bw[j].resize(w);
+      const int* const at[4] = {bi[0].data(), bi[1].data(), bi[2].data(), bi[3].data()};
+      const float* const wt[4] = {bw[0].data(), bw[1].data(), bw[2].data(), bw[3].data()};
 
       for (int y = y_begin; y < y_end; ++y) {
-        // Sample all 9 taps: compute bilinear indices per tap across the row, then stream each channel plane.
+        // Sample all 9 taps: bilinear indices per tap across the row, then every channel plane with them.
         for (int k = 0; k < 9; ++k) {
           const float* off_y = off.plane(2 * k) + static_cast<size_t>(y) * w;
           const float* off_x = off.plane(2 * k + 1) + static_cast<size_t>(y) * w;
@@ -1365,41 +657,15 @@ class CpuOps : public Ops {
           for (int xo = 0; xo < w; ++xo) {
             const float py = base_y + std::clamp(off_y[xo], -max_offset, max_offset);
             const float px = static_cast<float>(xo + dk_x) + std::clamp(off_x[xo], -max_offset, max_offset);
-            int idx[4] = {0, 0, 0, 0};
-            float wt[4] = {0, 0, 0, 0};
-            if (py > -1.0f && py < h && px > -1.0f && px < w) bilinear_setup(px, py, w, h, idx, wt);
-            bi0[xo] = idx[0], bi1[xo] = idx[1], bi2[xo] = idx[2], bi3[xo] = idx[3];
-            bw0[xo] = wt[0], bw1[xo] = wt[1], bw2[xo] = wt[2], bw3[xo] = wt[3];
+            int i4[4] = {0, 0, 0, 0};
+            float w4[4] = {0, 0, 0, 0};
+            if (py > -1.0f && py < h && px > -1.0f && px < w) bilinear_setup(px, py, w, h, i4, w4);
+            for (int j = 0; j < 4; ++j) bi[j][xo] = i4[j], bw[j][xo] = w4[j];
           }
-          for (int ic = 0; ic < cin; ++ic) {
-            const float* plane = x.plane(ic);
-            float* dst = col.data() + (static_cast<size_t>(ic) * 9 + k) * w;
-            for (int xo = 0; xo < w; ++xo) {
-              dst[xo] = bw0[xo] * plane[bi0[xo]] + bw1[xo] * plane[bi1[xo]] +
-                        bw2[xo] * plane[bi2[xo]] + bw3[xo] * plane[bi3[xo]];
-            }
-          }
+          for (int ic = 0; ic < cin; ++ic)
+            k_.gather4(col.data() + (static_cast<size_t>(ic) * 9 + k) * w, x.plane(ic), at, wt, w);
         }
-        // Blocked 1x1 GEMM over col[taps][w].
-        for (int ob = 0; ob < blocks; ++ob) {
-          const int oc0 = ob * 8, rem = std::min(8, cout - oc0);
-          float* out_ptrs[8];
-          for (int t = 0; t < rem; ++t) out_ptrs[t] = out->plane(oc0 + t) + static_cast<size_t>(y) * w;
-          const float* w_ob = w_packed + static_cast<size_t>(ob) * taps * 8;
-          const float* b_ob = bias.data + oc0;
-          for (int xs = 0; xs < w; xs += kStripW) {
-            const int len = std::min(kStripW, w - xs);
-#if JKP_CPU_AVX2
-            if (avx2) {
-              if (rem > 4) gemm1x1_strip8_avx2(col_rows.data(), taps, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              else gemm1x1_strip4_avx2(col_rows.data(), taps, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-            } else
-#endif
-            {
-              gemm1x1_strip_portable(col_rows.data(), taps, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-            }
-          }
-        }
+        linear_row(col_rows.data(), taps, w_packed, &bias, nullptr, act, *out, y, 0, w);
       }
     });
     return out;
@@ -1412,11 +678,11 @@ class CpuOps : public Ops {
     CpuPtr out = make(a.c, a.h, a.w);
     const float *ad = a.data(), *bd = b.data();
     float* od = out->data();
-    const size_t plane = static_cast<size_t>(a.h) * a.w;
-    tp_->parallel_for(a.c, [&](int c0, int c1) {
-      const size_t begin = static_cast<size_t>(c0) * plane, end = static_cast<size_t>(c1) * plane;
-      for (size_t i = begin; i < end; ++i) od[i] = ad[i] + bd[i];
-      activate(od + begin, static_cast<int>(end - begin), act);
+    tp_->parallel_for(a.c * a.h, [&](int t0, int t1) {
+      for (int t = t0; t < t1; ++t) {
+        const size_t at = static_cast<size_t>(t) * a.w;
+        k_.finish(od + at, bd + at, ad + at, a.w, act);
+      }
     });
     return out;
   }
@@ -1425,28 +691,13 @@ class CpuOps : public Ops {
     const CpuTensor& x = cpu(xp);
     ProfileScope ps(prof_, "avg_pool%d c%d %dx%d", k, x.c, x.w, x.h);
     CpuPtr out = make(x.c, x.h / k, x.w / k);
-    const float area = static_cast<float>(k * k);
     const int oh = out->h, ow = out->w;
     tp_->parallel_for(x.c * oh, [&](int t0, int t1) {
+      std::vector<const float*> rows(static_cast<size_t>(k));
       for (int t = t0; t < t1; ++t) {
         const int c = t / oh, y = t % oh;
-        const float* in_c = x.plane(c);
-        float* o = out->plane(c) + static_cast<size_t>(y) * ow;
-        if (k == 2) {
-          const float* r0 = in_c + static_cast<size_t>(2 * y) * x.w;
-          const float* r1 = r0 + x.w;
-          for (int xo = 0; xo < ow; ++xo)
-            o[xo] = ((r0[2 * xo] + r0[2 * xo + 1]) + (r1[2 * xo] + r1[2 * xo + 1])) / 4.0f;
-        } else {
-          for (int xo = 0; xo < ow; ++xo) {
-            float sum = 0;
-            for (int j = 0; j < k; ++j) {
-              const float* r = in_c + static_cast<size_t>(y * k + j) * x.w + xo * k;
-              for (int i = 0; i < k; ++i) sum += r[i];
-            }
-            o[xo] = sum / area;
-          }
-        }
+        for (int j = 0; j < k; ++j) rows[j] = x.plane(c) + static_cast<size_t>(y * k + j) * x.w;
+        k_.avg_pool(out->plane(c) + static_cast<size_t>(y) * ow, rows.data(), k, ow);
       }
     });
     return out;
@@ -1457,7 +708,7 @@ class CpuOps : public Ops {
     const int oh = x.h * scale, ow = x.w * scale;
     ProfileScope ps(prof_, "upsample%d c%d -> %dx%d", scale, x.c, ow, oh);
     CpuPtr out = make(x.c, oh, ow);
-    upsample_into(*tp_, x, scale, out->data());
+    upsample_into(k_, *tp_, x, scale, out->data());
     return out;
   }
 
@@ -1518,40 +769,27 @@ class CpuOps : public Ops {
     const float* s = sm.data();
 
     // Non-maximum suppression (simple_nms from SuperGlue, two refinement rounds).
-    std::vector<float> pooled(n), tmp(n), scratch(n), nms(n);
-    std::vector<uint8_t> is_max(n), suppressed(n);
-    max_filter(*tp_, s, scratch.data(), pooled.data(), w, h, radius);
-    tp_->parallel_for(h, [&](int y0, int y1) {
-      for (int i = y0 * w; i < y1 * w; ++i) is_max[i] = s[i] == pooled[i];
-    });
+    Scratch pooled(*pool_, n), rest(*pool_, n), scratch(*pool_, n), nms(*pool_, n), mask(*pool_, n),
+        suppressed(*pool_, n);
+    auto each_row = [&](const std::function<void(size_t)>& f) {
+      tp_->parallel_for(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) f(static_cast<size_t>(y) * w);
+      });
+    };
+    max_filter(k_, *tp_, s, scratch.data(), pooled.data(), w, h, radius);
+    each_row([&](size_t at) { k_.nms_equal(&mask[at], s + at, &pooled[at], w); });
     for (int round = 0; round < 2; ++round) {
-      tp_->parallel_for(h, [&](int y0, int y1) {
-        for (int i = y0 * w; i < y1 * w; ++i) tmp[i] = is_max[i] ? 1.0f : 0.0f;
-      });
-      max_filter(*tp_, tmp.data(), scratch.data(), pooled.data(), w, h, radius);
-      tp_->parallel_for(h, [&](int y0, int y1) {
-        for (int i = y0 * w; i < y1 * w; ++i) {
-          suppressed[i] = pooled[i] > 0;
-          tmp[i] = suppressed[i] ? 0.0f : s[i];
-        }
-      });
-      max_filter(*tp_, tmp.data(), scratch.data(), pooled.data(), w, h, radius);
-      tp_->parallel_for(h, [&](int y0, int y1) {
-        for (int i = y0 * w; i < y1 * w; ++i) is_max[i] = is_max[i] || (tmp[i] == pooled[i] && !suppressed[i]);
-      });
+      max_filter(k_, *tp_, mask.data(), scratch.data(), pooled.data(), w, h, radius);
+      each_row([&](size_t at) { k_.nms_suppress(&suppressed[at], &rest[at], s + at, &pooled[at], w); });
+      max_filter(k_, *tp_, rest.data(), scratch.data(), pooled.data(), w, h, radius);
+      each_row([&](size_t at) { k_.nms_restore(&mask[at], &rest[at], &pooled[at], &suppressed[at], w); });
     }
-    tp_->parallel_for(h, [&](int y0, int y1) {
-      for (int y = y0; y < y1; ++y) {
-        const bool by = y < radius || y >= h - radius;
-        float* nr = nms.data() + static_cast<size_t>(y) * w;
-        if (by) {
-          std::fill(nr, nr + w, 0.0f);
-        } else {
-          for (int x = 0; x < radius && x < w; ++x) nr[x] = 0.0f;
-          for (int x = radius; x < w - radius; ++x) nr[x] = is_max[y * w + x] ? s[y * w + x] : 0.0f;
-          for (int x = std::max(radius, w - radius); x < w; ++x) nr[x] = 0.0f;
-        }
-      }
+    each_row([&](size_t at) {
+      const int y = static_cast<int>(at / w);
+      float* row = &nms[at];
+      std::fill(row, row + w, 0.0f);
+      if (y < radius || y >= h - radius) return;
+      for (int x = radius; x < w - radius; ++x) row[x] = mask[at + x] != 0.0f ? s[at + x] : 0.0f;
     });
 
     // Selection: collect only non-zero maxima before sorting (50-100x fewer elements).
@@ -1678,7 +916,7 @@ class CpuOps : public Ops {
     const float* logit = lm.data();
 
     // Probabilities: softmax over the whole image.
-    std::vector<float> prob(n), pooled(n), scratch(n);
+    Scratch prob(*pool_, n), pooled(*pool_, n), scratch(*pool_, n);
     float max_logit = logit[0];
     for (int i = 1; i < n; ++i) max_logit = std::max(max_logit, logit[i]);
     std::vector<double> row_sums(h, 0.0);
@@ -1686,11 +924,8 @@ class CpuOps : public Ops {
       for (int y = y0; y < y1; ++y) {
         double s = 0.0;
         const int base = y * w;
-        for (int x = 0; x < w; ++x) {
-          float e = std::exp(logit[base + x] - max_logit);
-          prob[base + x] = e;
-          s += e;
-        }
+        k_.exp_minus(&prob[base], logit + base, max_logit, w);
+        for (int x = 0; x < w; ++x) s += prob[base + x];
         row_sums[y] = s;
       }
     });
@@ -1701,7 +936,7 @@ class CpuOps : public Ops {
       for (int i = y0 * w; i < y1 * w; ++i) prob[i] /= total;
     });
 
-    max_filter(*tp_, prob.data(), scratch.data(), pooled.data(), w, h, r);
+    max_filter(k_, *tp_, prob.data(), scratch.data(), pooled.data(), w, h, r);
     std::vector<int> idx;
     idx.reserve(static_cast<size_t>(std::min(n, std::max(params.top_k * 4, 4096))));
     for (int i = 0; i < n; ++i)
@@ -1771,36 +1006,8 @@ class CpuOps : public Ops {
     if (oh < 1 || ow < 1) throw std::runtime_error("resize: empty output");
     ProfileScope ps(prof_, "resize c%d %dx%d -> %dx%d", x.c, x.w, x.h, ow, oh);
     CpuPtr out = make(x.c, oh, ow);
-    auto taps = [](int in, int outn, std::vector<int>& i0, std::vector<int>& i1, std::vector<float>& l1) {
-      const float scale = static_cast<float>(in) / static_cast<float>(outn);
-      i0.resize(outn), i1.resize(outn), l1.resize(outn);
-      for (int d = 0; d < outn; ++d) {
-        const float src = std::max(scale * (static_cast<float>(d) + 0.5f) - 0.5f, 0.0f);
-        i0[d] = std::min(static_cast<int>(src), in - 1);
-        i1[d] = i0[d] + (i0[d] < in - 1 ? 1 : 0);
-        l1[d] = std::min(std::max(src - static_cast<float>(i0[d]), 0.0f), 1.0f);
-      }
-    };
-    std::vector<int> x0, x1, y0, y1;
-    std::vector<float> lx, ly;
-    taps(x.w, ow, x0, x1, lx);
-    taps(x.h, oh, y0, y1, ly);
-    tp_->parallel_for(oh, [&](int y_begin, int y_end) {
-      for (int c = 0; c < x.c; ++c) {
-        const float* in_c = x.plane(c);
-        float* out_c = out->plane(c);
-        for (int y = y_begin; y < y_end; ++y) {
-          const float* r0 = in_c + static_cast<size_t>(y0[y]) * x.w;
-          const float* r1 = in_c + static_cast<size_t>(y1[y]) * x.w;
-          float* o = out_c + static_cast<size_t>(y) * ow;
-          const float h1 = ly[y], h0 = 1.0f - h1;
-          for (int i = 0; i < ow; ++i) {
-            const float w1 = lx[i], w0 = 1.0f - w1;
-            o[i] = h0 * (w0 * r0[x0[i]] + w1 * r0[x1[i]]) + h1 * (w0 * r1[x0[i]] + w1 * r1[x1[i]]);
-          }
-        }
-      }
-    });
+    const AxisTaps tx = resize_taps(x.w, ow), ty = resize_taps(x.h, oh);
+    resample(k_, *tp_, x, tx, ty, out->data());
     return out;
   }
 
@@ -1871,77 +1078,30 @@ class CpuOps : public Ops {
     CpuPtr out = make(cout, oh, ow);
 
     if (k == 3) {
-      const float* w_packed = pack_weight(weight);
-      const int blocks = (cout + 7) / 8;
-      const size_t in_plane = static_cast<size_t>(x.h) * x.w;
+      ConvPlan plan = conv_plan(weight, bias, nullptr, act, *out, false);
       const float* x_data = x.data();
-      const bool avx2 = cpu_has_avx2();
-      (void)avx2;
-      // Interior output x: 2*xo - 1 >= 0 (xo >= 1) and 2*xo + 1 < x.w (xo <= (x.w - 2) / 2).
-      const int x_in0 = std::min(1, ow);
-      const int x_in1 = std::max(x_in0, std::min(ow, x.w / 2));
-      const bool split_blocks = oh < tp_->threads() * 2 && blocks > 1;
-      const int total_tasks = split_blocks ? oh * blocks : oh;
-
-      tp_->parallel_for(total_tasks, [&](int t0, int t1) {
-        auto run_row_block = [&](int y, int ob) {
-          const int oc0 = ob * 8, rem = std::min(8, cout - oc0);
-          float* out_ptrs[8];
-          for (int t = 0; t < rem; ++t) out_ptrs[t] = out->plane(oc0 + t) + static_cast<size_t>(y) * ow;
-          const float* w_ob = w_packed + static_cast<size_t>(ob) * cin * 9 * 8;
-          const float* b_ob = bias ? bias->data + oc0 : nullptr;
-          int y_rows[3];
+      const size_t in_plane = static_cast<size_t>(x.h) * x.w;
+      run_rows(plan, [&](int y, int g0, int g1) {
+        const float* rows[3];
+        // Columns 2 xo - 1 .. 2 xo + 1 of the input for kx = 0, 1, 2: odd columns, even ones, odd ones.
+        conv_row(plan, y, g0, g1, [&](int ic, int xs, int len, float* buf, int pitch) {
           for (int ky = 0; ky < 3; ++ky) {
-            int sy = 2 * y + ky - 1;
-            y_rows[ky] = (sy >= 0 && sy < x.h) ? sy : -1;
+            const int sy = 2 * y + ky - 1;
+            rows[ky] = sy >= 0 && sy < x.h ? x_data + static_cast<size_t>(ic) * in_plane + static_cast<size_t>(sy) * x.w
+                                           : nullptr;
+            float *even = buf + (2 * ky) * pitch, *odd = buf + (2 * ky + 1) * pitch;
+            if (!rows[ky]) {
+              std::fill(even, even + 2 * pitch, 0.0f);
+              continue;
+            }
+            // even[i] = column 2 (xs + i); odd[i] = column 2 (xs + i) - 1, for i <= len.
+            const float* src = rows[ky] + 2 * xs;
+            const int whole = std::min(len, (x.w - 2 * xs) / 2);  // pairs (even, odd) inside the row
+            odd[0] = xs > 0 ? src[-1] : 0.0f;
+            k_.deinterleave(even, odd + 1, src, whole);
+            if (whole < len) even[whole] = src[2 * whole], odd[whole + 1] = 0.0f;
           }
-          auto border_pixel = [&](int xo) {
-            float acc[8];
-            for (int t = 0; t < rem; ++t) acc[t] = b_ob ? b_ob[t] : 0.0f;
-            int sx_lut[3];
-            for (int kx = 0; kx < 3; ++kx) {
-              int sx = 2 * xo + kx - 1;
-              sx_lut[kx] = (sx >= 0 && sx < x.w) ? sx : -1;
-            }
-            for (int ic = 0; ic < cin; ++ic) {
-              const float* ip = x_data + static_cast<size_t>(ic) * in_plane;
-              const float* wic = w_ob + static_cast<size_t>(ic) * 9 * 8;
-              for (int ky = 0; ky < 3; ++ky) {
-                if (y_rows[ky] < 0) continue;
-                const float* row = ip + static_cast<size_t>(y_rows[ky]) * x.w;
-                const float* wp = wic + static_cast<size_t>(ky) * 3 * 8;
-                for (int kx = 0; kx < 3; ++kx, wp += 8) {
-                  if (sx_lut[kx] < 0) continue;
-                  const float v = row[sx_lut[kx]];
-                  for (int t = 0; t < rem; ++t) acc[t] += wp[t] * v;
-                }
-              }
-            }
-            activate_scalar(acc, rem, act);
-            for (int t = 0; t < rem; ++t) out_ptrs[t][xo] = acc[t];
-          };
-
-          for (int xo = 0; xo < x_in0; ++xo) border_pixel(xo);
-          for (int xs = x_in0; xs < x_in1; xs += kStripW) {
-            const int len = std::min(kStripW, x_in1 - xs);
-#if JKP_CPU_AVX2
-            if (avx2) {
-              conv3x3_s2_strip8_avx2(x_data, in_plane, cin, x.w, y_rows, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-            } else
-#endif
-            {
-              for (int xo = xs; xo < xs + len; ++xo) border_pixel(xo);
-            }
-          }
-          for (int xo = x_in1; xo < ow; ++xo) border_pixel(xo);
-        };
-
-        if (split_blocks) {
-          for (int task = t0; task < t1; ++task) run_row_block(task / blocks, task % blocks);
-        } else {
-          for (int y = t0; y < t1; ++y)
-            for (int ob = 0; ob < blocks; ++ob) run_row_block(y, ob);
-        }
+        }, 2, [](int ky, int kx, int pitch) { return kx == 1 ? 2 * ky * pitch : (2 * ky + 1) * pitch + kx / 2; });
       });
       return out;
     }
@@ -1967,7 +1127,7 @@ class CpuOps : public Ops {
               }
             }
           }
-          activate(o, ow, act);
+          k_.finish(o, o, nullptr, ow, act);
         }
     });
     return out;
@@ -2004,24 +1164,24 @@ class CpuOps : public Ops {
 
     const float* lg_d = lg.data();
     const float* rel_d = rel.data();
-    std::vector<float> heat(static_cast<size_t>(H) * W), pooled(static_cast<size_t>(H) * W),
-        scratch(static_cast<size_t>(H) * W);
+    Scratch heat(*pool_, static_cast<size_t>(H) * W), pooled(*pool_, static_cast<size_t>(H) * W),
+        scratch(*pool_, static_cast<size_t>(H) * W);
     tp_->parallel_for(h8, [&](int y_begin, int y_end) {
-      float e[65];
-      const size_t plane = static_cast<size_t>(h8) * w8;
-      for (int y = y_begin; y < y_end; ++y)
-        for (int x = 0; x < w8; ++x) {
-          const size_t at = static_cast<size_t>(y) * w8 + x;
-          float m = -INFINITY;
-          for (int c = 0; c < 65; ++c) m = std::max(m, lg_d[c * plane + at]);
-          float sum = 0;
-          for (int c = 0; c < 65; ++c) sum += e[c] = std::exp(lg_d[c * plane + at] - m);
-          for (int c = 0; c < 64; ++c)
-            heat[static_cast<size_t>(8 * y + c / 8) * W + 8 * x + c % 8] = e[c] / sum;
+      std::vector<float> e(static_cast<size_t>(65) * w8);
+      float* rows[65];
+      for (int c = 0; c < 65; ++c) rows[c] = e.data() + static_cast<size_t>(c) * w8;
+      for (int y = y_begin; y < y_end; ++y) {
+        for (int c = 0; c < 65; ++c)
+          std::memcpy(rows[c], lg_d + (static_cast<size_t>(c) * h8 + y) * w8, static_cast<size_t>(w8) * sizeof(float));
+        k_.softmax_rows(rows, 65, w8);
+        for (int c = 0; c < 64; ++c) {
+          float* o = &heat[static_cast<size_t>(8 * y + c / 8) * W + c % 8];
+          for (int x = 0; x < w8; ++x) o[8 * x] = rows[c][x];
         }
+      }
     });
 
-    max_filter(*tp_, heat.data(), scratch.data(), pooled.data(), W, H, r);
+    max_filter(k_, *tp_, heat.data(), scratch.data(), pooled.data(), W, H, r);
     std::vector<int> cand;
     for (int i = 0; i < H * W; ++i)
       if (heat[i] == pooled[i] && heat[i] > params.threshold) cand.push_back(i);
@@ -2101,187 +1261,213 @@ class CpuOps : public Ops {
     desc->assign(static_cast<size_t>(n) * dim, 0.0f);
     if (n == 0) return;
 
-    const bool lazy = f.pyramid && f.pyramid->normalized;
-    const CpuPyramid* pyr = lazy ? f.pyramid.get() : nullptr;
-    float sx_p[4] = {}, sy_p[4] = {};
-    if (lazy) {
-      for (size_t i = 0; i < pyr->parts.size(); ++i) {
-        sx_p[i] = upsample_ratio(pyr->parts[i]->w, pyr->width);
-        sy_p[i] = upsample_ratio(pyr->parts[i]->h, pyr->height);
-      }
-    }
-
-    auto sample_pyramid_pixel = [&](int px, int py, float* vals) {
-      const int X = px + pyr->left, Y = py + pyr->top;
-      float norm = 0.0f;
-      int pos = 0;
-      for (size_t pi = 0; pi < pyr->parts.size(); ++pi) {
-        const CpuTensor& pt = *pyr->parts[pi];
-        const size_t pplane = static_cast<size_t>(pt.h) * pt.w;
-        const float* pdata = pt.data();
-        if (pyr->scales[pi] == 1) {
-          const size_t idx = static_cast<size_t>(Y) * pt.w + X;
-          for (int ch = 0; ch < pt.c; ++ch) {
-            const float v = pdata[static_cast<size_t>(ch) * pplane + idx];
-            vals[pos++] = v;
-            norm += v * v;
-          }
-        } else {
-          const float src_x = sx_p[pi] * static_cast<float>(X);
-          const float src_y = sy_p[pi] * static_cast<float>(Y);
-          const int x0 = std::min(static_cast<int>(src_x), pt.w - 1);
-          const int y0 = std::min(static_cast<int>(src_y), pt.h - 1);
-          const int x1 = x0 + (x0 < pt.w - 1 ? 1 : 0);
-          const int y1 = y0 + (y0 < pt.h - 1 ? 1 : 0);
-          const float w1 = src_x - static_cast<float>(x0), w0 = 1.0f - w1;
-          const float h1 = src_y - static_cast<float>(y0), h0 = 1.0f - h1;
-          const size_t i00 = static_cast<size_t>(y0) * pt.w + x0;
-          const size_t i01 = static_cast<size_t>(y0) * pt.w + x1;
-          const size_t i10 = static_cast<size_t>(y1) * pt.w + x0;
-          const size_t i11 = static_cast<size_t>(y1) * pt.w + x1;
-          for (int ch = 0; ch < pt.c; ++ch) {
-            const float* pl = pdata + static_cast<size_t>(ch) * pplane;
-            const float v = h0 * (w0 * pl[i00] + w1 * pl[i01]) + h1 * (w0 * pl[i10] + w1 * pl[i11]);
-            vals[pos++] = v;
-            norm += v * v;
-          }
-        }
-      }
-      norm = std::max(std::sqrt(norm), 1e-12f);
-      for (int ch = 0; ch < c; ++ch) vals[ch] /= norm;
-    };
-
-    // Pack offset0_w, offset1_w, sf_w as [ob][taps][8] for fast AVX2 matvec / blocked matmul!
+    // Reads the C values of a pixel of the feature map, times `weight`, into (or added to) dst.
+    const PixelReader reader(k_, *tp_, *pool_, f, n * (K * K + 4 * M));
     const float* off0_packed = pack_weight(*p.offset0_w);
     const float* off1_packed = pack_weight(*p.offset1_w);
     const float* sf_packed = pack_weight(*p.sf_w);
-    const int sf_blocks = (c + 7) / 8;
-    const bool avx2 = cpu_has_avx2();
-    (void)off0_packed;
-    (void)off1_packed;
-    (void)avx2;
 
-    tp_->parallel_for(n, [&](int begin, int end) {
+    // Keypoints go through the head in batches whose samples fill one strip (6 x 16), so that both matrix
+    // products below run on full tiles and pass over their weights once per batch.
+    const int batch = std::max(1, kStrip / M), S = batch * M, rows_agg = M * c;
+    if (S > kStrip) throw std::runtime_error("describe: too many sample positions");
+    // Keypoints are taken in the order of their place in the image: neighbours read the same cache lines.
+    std::vector<int> order(static_cast<size_t>(n));
+    std::iota(order.begin(), order.end(), 0);
+    auto place = [&](int i) {
+      const int x = static_cast<int>((kpts.xy_norm[2 * i] / 2.0f + 0.5f) * wh[0]);
+      const int y = static_cast<int>((kpts.xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1]);
+      return static_cast<long long>(y / 8) * w + x;
+    };
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      const long long pa = place(a), pb = place(b);
+      return pa != pb ? pa < pb : a < b;
+    });
+    tp_->parallel_for((n + batch - 1) / batch, [&](int b_begin, int b_end) {
       std::vector<float> patch(static_cast<size_t>(c) * K * K), o0(2 * M), o1(2 * M);
-      std::vector<float> sampled_t(static_cast<size_t>(c) * M);  // [c][M] for blocked 1x1 sf_w!
-      std::vector<float> feat_t(static_cast<size_t>(c) * M);     // [c][M]
+      std::vector<float> value(static_cast<size_t>(c) + kOverread), sum(static_cast<size_t>(c) + kOverread);
+      std::vector<float> sampled(static_cast<size_t>(c) * S + kOverread);  // [c][S]
       std::vector<const float*> sampled_rows(static_cast<size_t>(c));
-      for (int ch = 0; ch < c; ++ch) sampled_rows[ch] = sampled_t.data() + static_cast<size_t>(ch) * M;
-      std::vector<float> tmp_vals(static_cast<size_t>(c));
+      for (int ch = 0; ch < c; ++ch) sampled_rows[ch] = sampled.data() + static_cast<size_t>(ch) * S;
+      std::vector<float> feat(static_cast<size_t>(batch) * rows_agg);  // [keypoint][M][c]
+      std::vector<float> d_batch(static_cast<size_t>(batch) * dim);
+      alignas(64) float acc[8 * kStrip];
 
-      for (int i = begin; i < end; ++i) {
-        const float kx = (kpts.xy_norm[2 * i] / 2.0f + 0.5f) * wh[0];
-        const float ky = (kpts.xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1];
-        const int ix = static_cast<int>(kx), iy = static_cast<int>(ky);
+      for (int bi0 = b_begin; bi0 < b_end; ++bi0) {
+        const int first = bi0 * batch, count = std::min(batch, n - first), samples = count * M;
+        // The surroundings of the next batch's keypoints: far apart in memory, one cache line per channel and row.
+        for (int j = first + batch; j < std::min(n, first + 2 * batch); ++j) {
+          const int i = order[j];
+          reader.prefetch(static_cast<int>((kpts.xy_norm[2 * i] / 2.0f + 0.5f) * wh[0]),
+                          static_cast<int>((kpts.xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1]), lo + 1);
+        }
+        for (int q = 0; q < count; ++q) {
+          const int i = order[first + q];
+          const float kx = (kpts.xy_norm[2 * i] / 2.0f + 0.5f) * wh[0];
+          const float ky = (kpts.xy_norm[2 * i + 1] / 2.0f + 0.5f) * wh[1];
+          const int ix = static_cast<int>(kx), iy = static_cast<int>(ky);
 
-        // KxK patch centred on truncated keypoint, zeros outside the map.
-        if (lazy) {
+          // KxK patch centred on the truncated keypoint, zeros outside the map.
           std::fill(patch.begin(), patch.end(), 0.0f);
           for (int a = 0; a < K; ++a)
             for (int b = 0; b < K; ++b) {
               const int py = iy - lo + a, px = ix - lo + b;
-              if (px >= 0 && px < w && py >= 0 && py < h) {
-                sample_pyramid_pixel(px, py, tmp_vals.data());
-                for (int ch = 0; ch < c; ++ch) patch[(ch * K + a) * K + b] = tmp_vals[ch];
-              }
+              if (px < 0 || px >= w || py < 0 || py >= h) continue;
+              const float s = reader.read(px, py, value.data());
+              for (int ch = 0; ch < c; ++ch) patch[(ch * K + a) * K + b] = value[ch] * s;
             }
-        } else {
-          for (int ch = 0; ch < c; ++ch) {
-            const float* plane = f.plane(ch);
-            for (int a = 0; a < K; ++a)
-              for (int b = 0; b < K; ++b) {
-                const int py = iy - lo + a, px = ix - lo + b;
-                patch[(ch * K + a) * K + b] = (px >= 0 && px < w && py >= 0 && py < h) ? plane[py * w + px] : 0.0f;
-              }
-          }
-        }
 
-        // Offsets: KxK valid conv -> SELU -> 1x1 conv, clamped.
-        const int taps = c * K * K;
-#if JKP_CPU_AVX2
-        if (avx2) {
-          matvec_packed8_avx2(patch.data(), taps, off0_packed, p.offset0_b->data, 2 * M, o0.data());
-          activate_avx2(o0.data(), 2 * M, Act::Selu);
-          matvec_packed8_avx2(o0.data(), 2 * M, off1_packed, p.offset1_b->data, 2 * M, o1.data());
+          // Offsets: KxK valid conv -> SELU -> 1x1 conv, clamped.
+          k_.matvec(o0.data(), patch.data(), off0_packed, p.offset0_b->data, c * K * K, 2 * M);
+          k_.finish(o0.data(), o0.data(), nullptr, 2 * M, Act::Selu);
+          k_.matvec(o1.data(), o0.data(), off1_packed, p.offset1_b->data, 2 * M, 2 * M);
           for (int j = 0; j < 2 * M; ++j) o1[j] = std::clamp(o1[j], -max_offset, max_offset);
-        } else
-#endif
-        {
-          for (int j = 0; j < 2 * M; ++j) {
-            const float* wk = p.offset0_w->data + static_cast<size_t>(j) * taps;
-            float acc = 0;
-            for (int t = 0; t < taps; ++t) acc += wk[t] * patch[t];
-            o0[j] = selu(acc + p.offset0_b->data[j]);
-          }
-          for (int j = 0; j < 2 * M; ++j) {
-            const float* wk = p.offset1_w->data + static_cast<size_t>(j) * 2 * M;
-            float acc = 0;
-            for (int t = 0; t < 2 * M; ++t) acc += wk[t] * o0[t];
-            o1[j] = std::clamp(acc + p.offset1_b->data[j], -max_offset, max_offset);
-          }
-        }
 
-        // Bilinear samples at keypoint + offset -> stored as sampled_t[ch][m].
-        for (int m = 0; m < M; ++m) {
-          float gx = 2.0f * (kx + o1[m]) / wh[0] - 1.0f, gy = 2.0f * (ky + o1[M + m]) / wh[1] - 1.0f;
-          gx = ((gx + 1.0f) / 2.0f) * wh[0], gy = ((gy + 1.0f) / 2.0f) * wh[1];
-          int bi[4];
-          float bw[4];
-          bilinear_setup(gx, gy, w, h, bi, bw);
-          if (lazy) {
-            for (int ch = 0; ch < c; ++ch) sampled_t[static_cast<size_t>(ch) * M + m] = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-              const float w_k = bw[k];
-              if (w_k == 0.0f) continue;
-              sample_pyramid_pixel(bi[k] % w, bi[k] / w, tmp_vals.data());
-              for (int ch = 0; ch < c; ++ch) sampled_t[static_cast<size_t>(ch) * M + m] += w_k * tmp_vals[ch];
+          // Bilinear samples at keypoint + offset.
+          for (int m = 0; m < M; ++m) {
+            float gx = 2.0f * (kx + o1[m]) / wh[0] - 1.0f, gy = 2.0f * (ky + o1[M + m]) / wh[1] - 1.0f;
+            gx = ((gx + 1.0f) / 2.0f) * wh[0], gy = ((gy + 1.0f) / 2.0f) * wh[1];
+            int at[4];
+            float bw[4];
+            bilinear_setup(gx, gy, w, h, at, bw);
+            std::fill(sum.begin(), sum.end(), 0.0f);
+            for (int j = 0; j < 4; ++j) {
+              if (bw[j] == 0.0f) continue;
+              const float s = reader.read(at[j] % w, at[j] / w, value.data());
+              k_.axpy(bw[j] * s, value.data(), sum.data(), c);
             }
-          } else {
-            for (int ch = 0; ch < c; ++ch)
-              sampled_t[static_cast<size_t>(ch) * M + m] = bilinear_apply(f.plane(ch), bi, bw);
+            float* dst = sampled.data() + q * M + m;
+            for (int ch = 0; ch < c; ++ch) dst[static_cast<size_t>(ch) * S] = sum[ch];
           }
         }
 
-        // 1x1 conv + SELU on the M samples: feat_t[c][M] = selu(sf_w[c][c] * sampled_t[c][M]).
-        for (int ob = 0; ob < sf_blocks; ++ob) {
-          const int oc0 = ob * 8, rem = std::min(8, c - oc0);
-          float* out_ptrs[8];
-          for (int t = 0; t < rem; ++t) out_ptrs[t] = feat_t.data() + static_cast<size_t>(oc0 + t) * M;
-          const float* w_ob = sf_packed + static_cast<size_t>(ob) * c * 8;
-          for (int ms = 0; ms < M; ms += kStripW) {
-            const int len = std::min(kStripW, M - ms);
-#if JKP_CPU_AVX2
-            if (avx2) {
-              if (rem > 4) gemm1x1_strip8_avx2(sampled_rows.data(), c, ms, len, w_ob, nullptr, out_ptrs, rem, Act::Selu);
-              else gemm1x1_strip4_avx2(sampled_rows.data(), c, ms, len, w_ob, nullptr, out_ptrs, rem, Act::Selu);
-            } else
-#endif
-            {
-              gemm1x1_strip_portable(sampled_rows.data(), c, ms, len, w_ob, nullptr, out_ptrs, rem, Act::Selu);
-            }
+        // 1x1 conv + SELU on the samples.
+        for (int ob = 0; ob < (c + 7) / 8; ++ob) {
+          const int outs = std::min(8, c - ob * 8);
+          std::fill(acc, acc + 8 * kStrip, 0.0f);
+          k_.accumulate(acc, sampled_rows.data(), sf_packed + static_cast<size_t>(ob) * c * 8, c, samples, outs);
+          for (int o = 0; o < outs; ++o) {
+            float* a = acc + o * kStrip;
+            k_.finish(a, a, nullptr, samples, Act::Selu);
+            for (int j = 0; j < samples; ++j) feat[static_cast<size_t>(j) * c + ob * 8 + o] = a[j];
           }
         }
 
-        // Aggregate with agg_w[M][c][dim].
-        float* d = desc->data() + static_cast<size_t>(i) * dim;
-#if JKP_CPU_AVX2
-        if (avx2) {
-          aggregate_avx2(feat_t.data(), M, c, p.agg_w->data, dim, d);
-        } else
-#endif
-        {
-          for (int m = 0; m < M; ++m)
-            for (int ch = 0; ch < c; ++ch)
-              axpy(feat_t[static_cast<size_t>(ch) * M + m],
-                   p.agg_w->data + (static_cast<size_t>(m) * c + ch) * dim, d, dim);
+        // Aggregate with agg_w[M * c][dim] and normalize.
+        std::fill(d_batch.begin(), d_batch.end(), 0.0f);
+        k_.gemm(d_batch.data(), feat.data(), rows_agg, p.agg_w->data, rows_agg, dim, count);
+        for (int q = 0; q < count; ++q) {
+          const float* v = d_batch.data() + static_cast<size_t>(q) * dim;
+          float* d = desc->data() + static_cast<size_t>(order[first + q]) * dim;
+          const float norm = std::max(std::sqrt(k_.sum_squares(v, dim)), 1e-12f);
+          for (int j = 0; j < dim; ++j) d[j] = v[j] / norm;
         }
-        float norm = 0;
-        for (int j = 0; j < dim; ++j) norm += d[j] * d[j];
-        norm = std::max(std::sqrt(norm), 1e-12f);
-        for (int j = 0; j < dim; ++j) d[j] /= norm;
       }
     });
   }
+
+ private:
+  // Pixels of a feature map, stored or a normalized lazy pyramid.
+  class PixelReader {
+   public:
+    // reads: about how many pixels will be read. Upsampled parts that are not large against that are copied with
+    // their channels together, so that a pixel is one run of memory instead of one cache miss per channel.
+    PixelReader(const CpuKernels& k, ThreadPool& tp, CpuPool& pool, const CpuTensor& f, int reads) : k_(k), f_(f) {
+      if (!f.pyramid || !f.pyramid->normalized) {
+        f.data();
+        return;
+      }
+      pyr_ = f.pyramid.get();
+      for (size_t i = 0; i < pyr_->parts.size(); ++i) {
+        const CpuTensor& t = *pyr_->parts[i];
+        Part part;
+        part.t = &t;
+        part.data = t.data();
+        part.scale = pyr_->scales[i];
+        part.sx = upsample_ratio(t.w, pyr_->width), part.sy = upsample_ratio(t.h, pyr_->height);
+        if (part.scale != 1 && static_cast<long long>(t.h) * t.w <= 2LL * reads) {
+          part.packed = std::make_unique<Scratch>(pool, t.n);
+          float* dst = part.packed->data();
+          tp.parallel_for(t.h, [&](int y0, int y1) {
+            constexpr int kBlock = 16;
+            for (int y = y0; y < y1; ++y)
+              for (int x0 = 0; x0 < t.w; x0 += kBlock)
+                for (int c = 0; c < t.c; ++c) {
+                  const float* s = t.plane(c) + static_cast<size_t>(y) * t.w;
+                  float* o = dst + static_cast<size_t>(y) * t.w * t.c + c;
+                  for (int x = x0; x < std::min(x0 + kBlock, t.w); ++x) o[static_cast<size_t>(x) * t.c] = s[x];
+                }
+          });
+        }
+        parts_.push_back(std::move(part));
+      }
+    }
+
+    // Asks for the rows within r of pixel (px, py) in the full-resolution part.
+    void prefetch(int px, int py, int r) const {
+      for (const Part& p : parts_) {
+        if (p.scale != 1) continue;
+        const CpuTensor& t = *p.t;
+        const int X = std::clamp(px + pyr_->left, 0, t.w - 1), Y = py + pyr_->top;
+        for (int y = std::max(0, Y - r); y <= std::min(t.h - 1, Y + r); ++y)
+          for (int c = 0; c < t.c; ++c) jkp::prefetch(t.plane(c) + static_cast<size_t>(y) * t.w + X);
+      }
+    }
+
+    // Writes the pixel's channels to v and returns the factor they still have to be multiplied with.
+    float read(int px, int py, float* v) const {
+      if (!pyr_) {
+        const size_t plane = static_cast<size_t>(f_.h) * f_.w, at = static_cast<size_t>(py) * f_.w + px;
+        const float* d = f_.data();
+        for (int c = 0; c < f_.c; ++c) v[c] = d[static_cast<size_t>(c) * plane + at];
+        return 1.0f;
+      }
+      const int X = px + pyr_->left, Y = py + pyr_->top;
+      float* o = v;
+      for (const Part& p : parts_) {
+        const CpuTensor& t = *p.t;
+        const size_t plane = static_cast<size_t>(t.h) * t.w;
+        if (p.scale == 1) {
+          const float* s = p.data + static_cast<size_t>(Y) * t.w + X;
+          for (int c = 0; c < t.c; ++c) o[c] = s[static_cast<size_t>(c) * plane];
+        } else {
+          const float src_x = p.sx * static_cast<float>(X), src_y = p.sy * static_cast<float>(Y);
+          const int x0 = std::min(static_cast<int>(src_x), t.w - 1), y0 = std::min(static_cast<int>(src_y), t.h - 1);
+          const int x1 = x0 + (x0 < t.w - 1 ? 1 : 0), y1 = y0 + (y0 < t.h - 1 ? 1 : 0);
+          const float w1 = src_x - static_cast<float>(x0), w0 = 1.0f - w1;
+          const float h1 = src_y - static_cast<float>(y0), h0 = 1.0f - h1;
+          const size_t at[4] = {static_cast<size_t>(y0) * t.w + x0, static_cast<size_t>(y0) * t.w + x1,
+                                static_cast<size_t>(y1) * t.w + x0, static_cast<size_t>(y1) * t.w + x1};
+          if (p.packed) {
+            const float* d = p.packed->data();
+            const float* const q[4] = {d + at[0] * t.c, d + at[1] * t.c, d + at[2] * t.c, d + at[3] * t.c};
+            k_.bilinear4(o, q, w0, w1, h0, h1, t.c);
+          } else {
+            for (int c = 0; c < t.c; ++c) {
+              const float* s = p.data + static_cast<size_t>(c) * plane;
+              o[c] = h0 * (w0 * s[at[0]] + w1 * s[at[1]]) + h1 * (w0 * s[at[2]] + w1 * s[at[3]]);
+            }
+          }
+        }
+        o += t.c;
+      }
+      return 1.0f / std::max(std::sqrt(k_.sum_squares(v, f_.c)), 1e-12f);
+    }
+
+   private:
+    struct Part {
+      const CpuTensor* t = nullptr;
+      const float* data = nullptr;
+      int scale = 1;
+      float sx = 0, sy = 0;
+      std::unique_ptr<Scratch> packed;  // [h][w][c]
+    };
+    const CpuKernels& k_;
+    const CpuTensor& f_;
+    const CpuPyramid* pyr_ = nullptr;
+    std::vector<Part> parts_;
+  };
+
 
  private:
   CpuPtr make(int c, int h, int w) { return std::make_shared<CpuTensor>(pool_, c, h, w); }
@@ -2307,302 +1493,406 @@ class CpuOps : public Ops {
     return res.first->second.data();
   }
 
-  template <bool Reflect>
-  CpuPtr conv2d_impl(const CpuTensor& x, const Param& weight, const Param* bias, Act act) {
-    const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2], pad = k / 2;
-    const int h = x.h, w = x.w;
+  // Transformed 3x3 weights G w G^T for wino_rows: [blocks][16][cin][8].
+  const float* pack_winograd(const Param& weight) {
+    auto it = winograd_weights_.find(weight.data);
+    if (it != winograd_weights_.end()) return it->second.data();
+    static const float G[4][3] = {{1.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, {0.5f, -0.5f, 0.5f}, {0.0f, 0.0f, 1.0f}};
+    const size_t cout = static_cast<size_t>(weight.shape[0]), cin = static_cast<size_t>(weight.shape[1]);
+    std::vector<float> buf((cout + 7) / 8 * 16 * cin * 8, 0.0f);
+    for (size_t oc = 0; oc < cout; ++oc)
+      for (size_t ic = 0; ic < cin; ++ic) {
+        const float* w = weight.data + (oc * cin + ic) * 9;
+        for (size_t f = 0; f < 16; ++f) {
+          float v = 0;
+          for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) v += G[f / 4][i] * G[f % 4][j] * w[i * 3 + j];
+          buf[((oc / 8 * 16 + f) * cin + ic) * 8 + oc % 8] = v;
+        }
+      }
+    return winograd_weights_.emplace(weight.data, std::move(buf)).first->second.data();
+  }
+
+  // One convolution into `out`: its packed weights, and how its work is cut up.
+  struct ConvPlan {
+    const float* w = nullptr;     // [blocks][cin * k * k][8]; winograd: [blocks][16][cin][8]
+    const Param* bias = nullptr;
+    const CpuTensor* add = nullptr;  // added before the activation
+    Act act = Act::None;
+    CpuTensor* out = nullptr;
+    int cin = 0, k = 0;
+    int groups = 0;         // of kGroup blocks of 8 output channels
+    bool by_group = false;  // short maps: split the output channels over the threads as well
+    bool wino = false;      // conv2d by wino_rows, two rows at a time
+    int steps() const { return wino ? (out->h + 1) / 2 : out->h; }
+  };
+  static constexpr int kGroup = 4;
+
+  ConvPlan conv_plan(const Param& weight, const Param* bias, const CpuTensor* add, Act act, CpuTensor& out,
+                     bool stride1) {
+    ConvPlan p;
+    p.bias = bias, p.add = add, p.act = act, p.out = &out;
+    p.cin = weight.shape[1], p.k = weight.shape[2];
+    // Winograd pays off where the multiplications dominate: both sides wide, and rows of several vectors.
+    p.wino = stride1 && p.k == 3 && p.cin >= 32 && out.c >= 32 && out.h >= 4 && out.w >= 64;
+    p.w = p.wino ? pack_winograd(weight) : pack_weight(weight);
+    p.groups = ((out.c + 7) / 8 + kGroup - 1) / kGroup;
+    p.by_group = p.steps() < 4 * tp_->threads() && p.groups > 1;
+    return p;
+  }
+
+  // Calls f(step, first group, last group) over all rows (pairs of rows with Winograd) and groups, in parallel.
+  void run_rows(const ConvPlan& p, const std::function<void(int, int, int)>& f) {
+    tp_->parallel_for(p.by_group ? p.steps() * p.groups : p.steps(), [&](int t0, int t1) {
+      for (int t = t0; t < t1; ++t) {
+        if (p.by_group) f(t / p.groups, t % p.groups, t % p.groups + 1);
+        else f(t, 0, p.groups);
+      }
+    });
+  }
+
+  // Output channels [oc, oc + n), row y, pixels [xs, xs + len): bias in, activation out.
+  void begin_block(const ConvPlan& p, int block, float* acc) const {
+    const int oc = block * 8, n = std::min(8, p.out->c - oc);
+    for (int o = 0; o < n; ++o) std::fill(acc + o * kStrip, acc + (o + 1) * kStrip, p.bias ? p.bias->data[oc + o] : 0.0f);
+  }
+  void end_block(const ConvPlan& p, int block, int y, int xs, int len, const float* acc) const {
+    const int oc = block * 8, n = std::min(8, p.out->c - oc);
+    for (int o = 0; o < n; ++o) {
+      const size_t at = static_cast<size_t>(y) * p.out->w + xs;
+      k_.finish(p.out->plane(oc + o) + at, acc + o * kStrip, p.add ? p.add->plane(oc + o) + at : nullptr, len, p.act);
+    }
+  }
+
+  // One output row of a k x k convolution (k > 1), for groups [g0, g1). Input channels are taken a few at a time
+  // and copied to a buffer that fits the L1 cache, together with the padding, then used for every output block.
+  // pack(ic, xs, len, buf, pitch) writes the k * lines rows of channel ic needed for pixels [xs, xs + len);
+  // place(ky, kx, pitch) is where in them the values for tap (ky, kx) start.
+  template <class Pack, class Place>
+  void conv_row(const ConvPlan& p, int y, int g0, int g1, const Pack& pack, int lines, const Place& place) const {
+    constexpr int kPitch = kStrip + 16 + kOverread;
+    const int k = p.k, kk = k * k, per_channel = k * lines * kPitch, W = p.out->w;
+    const int tile = std::max(1, 72 / kk), blocks = (p.out->c + 7) / 8;
+    alignas(64) float acc[kGroup][8 * kStrip];
+    thread_local std::vector<float> buf;
+    thread_local std::vector<const float*> rows;
+    if (buf.size() < static_cast<size_t>(tile) * per_channel) buf.resize(static_cast<size_t>(tile) * per_channel);
+    if (rows.size() < static_cast<size_t>(tile) * kk) rows.resize(static_cast<size_t>(tile) * kk);
+    for (int ic = 0, t = 0; ic < tile; ++ic)
+      for (int ky = 0; ky < k; ++ky)
+        for (int kx = 0; kx < k; ++kx) rows[t++] = buf.data() + ic * per_channel + place(ky, kx, kPitch);
+
+    for (int xs = 0; xs < W; xs += kStrip) {
+      const int len = std::min(kStrip, W - xs);
+      for (int g = g0; g < g1; ++g) {
+        const int b0 = g * kGroup, nb = std::min(kGroup, blocks - b0);
+        for (int b = 0; b < nb; ++b) begin_block(p, b0 + b, acc[b]);
+        for (int ic0 = 0; ic0 < p.cin; ic0 += tile) {
+          const int nc = std::min(tile, p.cin - ic0);
+          for (int ic = 0; ic < nc; ++ic) pack(ic0 + ic, xs, len, buf.data() + ic * per_channel, kPitch);
+          for (int b = 0; b < nb; ++b)
+            k_.accumulate(acc[b], rows.data(), p.w + (static_cast<size_t>(b0 + b) * p.cin + ic0) * kk * 8, nc * kk, len,
+                          std::min(8, p.out->c - (b0 + b) * 8));
+        }
+        for (int b = 0; b < nb; ++b) end_block(p, b0 + b, y, xs, len, acc[b]);
+      }
+    }
+  }
+
+  // Output rows y and y + 1 of a 3x3 convolution by Winograd F(2x2, 3x3), for groups [g0, g1).
+  // A 2x2 block of outputs comes from a 4x4 block d of the input as A^T ((G w G^T) * (B^T d B)) A: 16
+  // multiplications instead of 36, and the direct convolution's result up to rounding.
+  // The 16 frequencies are independent linear maps of the transformed input channels, so each one is a 1x1
+  // convolution on a map of half the size: 2.25x fewer multiplications in all.
+  // pack(ic, xs, len, buf, pitch) writes input rows y - 1 .. y + 2 of channel ic, columns [xs - 1, xs + len + 1).
+  template <class Pack>
+  void wino_rows(const ConvPlan& p, int y, int g0, int g1, const Pack& pack) const {
+    constexpr int kTile = 32;  // input channels at a time: their 16 maps stay in the L2 cache
+    constexpr int kIn = 2 * kStrip + 2 + kOverread, kV = kStrip + kOverread, kAcc = 16 * 8 * kStrip;
+    const int W = p.out->w, H = p.out->h, b0 = g0 * kGroup, b1 = std::min(g1 * kGroup, (p.out->c + 7) / 8);
+    thread_local std::vector<float> v(static_cast<size_t>(kTile) * 16 * kV), acc_store;
+    if (acc_store.size() < static_cast<size_t>(b1 - b0) * kAcc + 16) acc_store.resize(static_cast<size_t>(b1 - b0) * kAcc + 16);
+    float* acc = acc_store.data();
+    while (reinterpret_cast<uintptr_t>(acc) % 64) ++acc;
+    float in[4 * kIn];
+    const float* const in_rows[4] = {in, in + kIn, in + 2 * kIn, in + 3 * kIn};
+    float out_rows[2][2 * kStrip];
+    float* const outs[2] = {out_rows[0], out_rows[1]};
+
+    for (int xs = 0; xs < W; xs += 2 * kStrip) {
+      const int len = std::min(2 * kStrip, W - xs), n = (len + 1) / 2;
+      std::fill(acc, acc + static_cast<size_t>(b1 - b0) * kAcc, 0.0f);
+      if (p.bias)  // frequency (1, 1) reaches the four outputs with weight 1
+        for (int oc = b0 * 8; oc < std::min(b1 * 8, p.out->c); ++oc) {
+          float* a = acc + static_cast<size_t>(oc / 8 - b0) * kAcc + (5 * 8 + oc % 8) * kStrip;
+          std::fill(a, a + kStrip, p.bias->data[oc]);
+        }
+      for (int ic0 = 0; ic0 < p.cin; ic0 += kTile) {
+        const int nc = std::min(kTile, p.cin - ic0);
+        for (int ic = 0; ic < nc; ++ic) {
+          pack(ic0 + ic, xs, 2 * n, in, kIn);
+          k_.wino_input(&v[static_cast<size_t>(ic) * kV], kTile * kV, in_rows, n);
+        }
+        for (int f = 0; f < 16; ++f) {
+          const float* rows[kTile];
+          for (int ic = 0; ic < nc; ++ic) rows[ic] = &v[static_cast<size_t>(f * kTile + ic) * kV];
+          for (int b = b0; b < b1; ++b)
+            k_.accumulate(acc + static_cast<size_t>(b - b0) * kAcc + f * 8 * kStrip, rows,
+                          p.w + (static_cast<size_t>(b * 16 + f) * p.cin + ic0) * 8, nc, n, std::min(8, p.out->c - b * 8));
+        }
+      }
+      for (int oc = b0 * 8; oc < std::min(b1 * 8, p.out->c); ++oc) {
+        k_.wino_output(outs, acc + static_cast<size_t>(oc / 8 - b0) * kAcc + (oc % 8) * kStrip, 8 * kStrip, n);
+        for (int j = 0; j < 2 && y + j < H; ++j) {
+          const size_t at = static_cast<size_t>(y + j) * W + xs;
+          k_.finish(p.out->plane(oc) + at, outs[j], p.add ? p.add->plane(oc) + at : nullptr, len, p.act);
+        }
+      }
+    }
+  }
+
+  // One output row as a linear map of `taps` input rows (a 1x1 convolution), pixels [x0, x1).
+  void linear_row(const float* const* rows, int taps, const float* w, const Param* bias, const CpuTensor* add, Act act,
+                  CpuTensor& out, int y, int x0, int x1) const {
+    ConvPlan p;
+    p.w = w, p.bias = bias, p.add = add, p.act = act, p.out = &out, p.cin = taps, p.k = 1;
+    linear_row(p, rows, y, 0, ((out.c + 7) / 8 + kGroup - 1) / kGroup, x0, x1, nullptr);
+  }
+  // extra(block, xs, len, acc): adds to a block's sums, may be null.
+  void linear_row(const ConvPlan& p, const float* const* rows, int y, int g0, int g1, int x0, int x1,
+                  const std::function<void(int, int, int, float*)>& extra) const {
+    constexpr int kTaps = 48;
+    const int blocks = (p.out->c + 7) / 8;
+    alignas(64) float acc[kGroup][8 * kStrip];
+    const float* at[kTaps];
+    for (int xs = x0; xs < x1; xs += kStrip) {
+      const int len = std::min(kStrip, x1 - xs);
+      for (int g = g0; g < g1; ++g) {
+        const int b0 = g * kGroup, nb = std::min(kGroup, blocks - b0);
+        for (int b = 0; b < nb; ++b) begin_block(p, b0 + b, acc[b]);
+        for (int t0 = 0; t0 < p.cin; t0 += kTaps) {
+          const int nt = std::min(kTaps, p.cin - t0);
+          for (int t = 0; t < nt; ++t) at[t] = rows[t0 + t] + xs;
+          for (int b = 0; b < nb; ++b)
+            k_.accumulate(acc[b], at, p.w + (static_cast<size_t>(b0 + b) * p.cin + t0) * 8, nt, len,
+                          std::min(8, p.out->c - (b0 + b) * 8));
+        }
+        for (int b = 0; b < nb; ++b) {
+          if (extra) extra(b0 + b, xs, len, acc[b]);
+          end_block(p, b0 + b, y, xs, len, acc[b]);
+        }
+      }
+    }
+  }
+
+  // Convolution with stride 1 and "same" padding, zeros or mirrored; `add` is added before the activation.
+  TensorPtr conv(const TensorPtr& xp, const Param& weight, const Param* bias, const CpuTensor* add, Act act,
+                 bool reflect) {
+    const CpuTensor& x = cpu(xp);
+    const int cout = weight.shape[0], cin = weight.shape[1], k = weight.shape[2], pad = k / 2, h = x.h, w = x.w;
+    if (cin != x.c || weight.shape[3] != k || k % 2 == 0) throw std::runtime_error("conv2d: shape mismatch");
+    if (k > 17) throw std::runtime_error("conv2d: kernel too large");
+    const bool lazy = x.pyramid && !x.pyramid->normalized;
+    ProfileScope ps(prof_, "conv%dx%d%s %3d->%-3d %4dx%-4d%s", k, k, reflect && k > 1 ? "_ref" : "", cin, cout, w, h,
+                    lazy ? " pyramid" : "");
+    if (k == 1 && lazy) return conv1x1_pyramid(x, weight, bias, add, act);
+    if (k > 1 && lazy) return conv_pyramid(x, weight, bias, add, act, reflect);
+
     CpuPtr out = make(cout, h, w);
+    ConvPlan plan = conv_plan(weight, bias, add, act, *out, true);
     const float* x_data = x.data();
     const size_t plane = static_cast<size_t>(h) * w;
-
-    if (k == 1 || k == 3 || k == 5) {
-      const float* w_packed = pack_weight(weight);
-      const int blocks = (cout + 7) / 8;
-      const bool avx2 = cpu_has_avx2();
-      const bool split_blocks = h < tp_->threads() * 2 && blocks > 1;
-      const int total_tasks = split_blocks ? h * blocks : h;
-
-      tp_->parallel_for(total_tasks, [&](int t0, int t1) {
-        std::vector<const float*> in_rows_1x1;
-        if (k == 1) in_rows_1x1.resize(static_cast<size_t>(cin));
-
-        auto run_row_block = [&](int y, int ob) {
-          const int oc0 = ob * 8, rem = std::min(8, cout - oc0);
-          float* out_ptrs[8];
-          for (int t = 0; t < rem; ++t) out_ptrs[t] = out->plane(oc0 + t) + static_cast<size_t>(y) * w;
-          const float* b_ob = bias ? bias->data + oc0 : nullptr;
-
-          if (k == 1) {
-            const float* w_ob = w_packed + static_cast<size_t>(ob) * cin * 8;
-            for (int ic = 0; ic < cin; ++ic) in_rows_1x1[ic] = x_data + static_cast<size_t>(ic) * plane + static_cast<size_t>(y) * w;
-            for (int xs = 0; xs < w; xs += kStripW) {
-              const int len = std::min(kStripW, w - xs);
-#if JKP_CPU_AVX2
-              if (avx2) {
-                if (rem > 4) gemm1x1_strip8_avx2(in_rows_1x1.data(), cin, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-                else gemm1x1_strip4_avx2(in_rows_1x1.data(), cin, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              } else
-#endif
-              {
-                gemm1x1_strip_portable(in_rows_1x1.data(), cin, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              }
-            }
-          } else if (k == 3) {
-            const float* w_ob = w_packed + static_cast<size_t>(ob) * cin * 9 * 8;
-            int y_rows[3];
-            for (int ky = 0; ky < 3; ++ky) {
-              int sy = y + ky - 1;
-              if constexpr (Reflect) y_rows[ky] = mirror(sy, h);
-              else y_rows[ky] = (sy >= 0 && sy < h) ? sy : -1;
-            }
-            const int x_in0 = std::min(1, w);
-            const int x_in1 = std::max(x_in0, w - 1);
-            for (int xo = 0; xo < x_in0; ++xo)
-              conv_kxk_pixel<3, Reflect>(x_data, plane, cin, w, y_rows, xo, w_ob, b_ob, out_ptrs, rem, act);
-            for (int xs = x_in0; xs < x_in1; xs += kStripW) {
-              const int len = std::min(kStripW, x_in1 - xs);
-#if JKP_CPU_AVX2
-              if (avx2) {
-                if (rem > 4) conv_kxk_strip8_avx2<3>(x_data, plane, cin, w, y_rows, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-                else conv_kxk_strip4_avx2<3>(x_data, plane, cin, w, y_rows, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              } else
-#endif
-              {
-                conv_kxk_strip_portable<3>(x_data, plane, cin, w, y_rows, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              }
-            }
-            for (int xo = x_in1; xo < w; ++xo)
-              conv_kxk_pixel<3, Reflect>(x_data, plane, cin, w, y_rows, xo, w_ob, b_ob, out_ptrs, rem, act);
-          } else {  // k == 5
-            const float* w_ob = w_packed + static_cast<size_t>(ob) * cin * 25 * 8;
-            int y_rows[5];
-            for (int ky = 0; ky < 5; ++ky) {
-              int sy = y + ky - 2;
-              if constexpr (Reflect) y_rows[ky] = mirror(sy, h);
-              else y_rows[ky] = (sy >= 0 && sy < h) ? sy : -1;
-            }
-            const int x_in0 = std::min(2, w);
-            const int x_in1 = std::max(x_in0, w - 2);
-            for (int xo = 0; xo < x_in0; ++xo)
-              conv_kxk_pixel<5, Reflect>(x_data, plane, cin, w, y_rows, xo, w_ob, b_ob, out_ptrs, rem, act);
-            for (int xs = x_in0; xs < x_in1; xs += kStripW) {
-              const int len = std::min(kStripW, x_in1 - xs);
-#if JKP_CPU_AVX2
-              if (avx2) {
-                if (rem > 4) conv_kxk_strip8_avx2<5>(x_data, plane, cin, w, y_rows, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-                else conv_kxk_strip4_avx2<5>(x_data, plane, cin, w, y_rows, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              } else
-#endif
-              {
-                conv_kxk_strip_portable<5>(x_data, plane, cin, w, y_rows, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              }
-            }
-            for (int xo = x_in1; xo < w; ++xo)
-              conv_kxk_pixel<5, Reflect>(x_data, plane, cin, w, y_rows, xo, w_ob, b_ob, out_ptrs, rem, act);
-          }
-        };
-
-        if (split_blocks) {
-          for (int task = t0; task < t1; ++task) run_row_block(task / blocks, task % blocks);
-        } else if (k == 3 && avx2 && blocks >= 2 && cin >= 16) {
-#if JKP_CPU_AVX2
-          std::vector<float*> out_row_ptrs(static_cast<size_t>(cout));
-          const float* bias_ptr = bias ? bias->data : nullptr;
-          for (int y = t0; y < t1; ++y) {
-            for (int oc = 0; oc < cout; ++oc) out_row_ptrs[oc] = out->plane(oc) + static_cast<size_t>(y) * w;
-            int y_rows[3];
-            for (int ky = 0; ky < 3; ++ky) {
-              int sy = y + ky - 1;
-              if constexpr (Reflect) y_rows[ky] = mirror(sy, h);
-              else y_rows[ky] = (sy >= 0 && sy < h) ? sy : -1;
-            }
-            const int x_in0 = std::min(1, w);
-            const int x_in1 = std::max(x_in0, w - 1);
-            for (int ob = 0; ob < blocks; ++ob) {
-              const int oc0 = ob * 8, rem = std::min(8, cout - oc0);
-              float* op[8];
-              for (int t = 0; t < rem; ++t) op[t] = out_row_ptrs[oc0 + t];
-              const float* w_ob = w_packed + static_cast<size_t>(ob) * cin * 9 * 8;
-              const float* b_ob = bias_ptr ? bias_ptr + oc0 : nullptr;
-              for (int xo = 0; xo < x_in0; ++xo)
-                conv_kxk_pixel<3, Reflect>(x_data, plane, cin, w, y_rows, xo, w_ob, b_ob, op, rem, act);
-              for (int xo = x_in1; xo < w; ++xo)
-                conv_kxk_pixel<3, Reflect>(x_data, plane, cin, w, y_rows, xo, w_ob, b_ob, op, rem, act);
-            }
-            for (int xs = x_in0; xs < x_in1; xs += kStripW) {
-              const int len = std::min(kStripW, x_in1 - xs);
-              for (int ob0 = 0; ob0 < blocks; ob0 += 8) {
-                const int nb = std::min(8, blocks - ob0);
-                conv3x3_strip_multiblock_avx2(x_data, plane, cin, cout, w, y_rows, xs, len, w_packed, bias_ptr,
-                                              out_row_ptrs.data(), ob0, nb, act);
-              }
-            }
-          }
-#endif
-        } else {
-          for (int y = t0; y < t1; ++y)
-            for (int ob = 0; ob < blocks; ++ob) run_row_block(y, ob);
-        }
+    if (k == 1) {
+      run_rows(plan, [&](int y, int g0, int g1) {
+        thread_local std::vector<const float*> rows;
+        rows.resize(static_cast<size_t>(cin));
+        for (int ic = 0; ic < cin; ++ic) rows[ic] = x_data + static_cast<size_t>(ic) * plane + static_cast<size_t>(y) * w;
+        linear_row(plan, rows.data(), y, g0, g1, 0, w, nullptr);
       });
       return out;
     }
-
-    // General odd kernel fallback.
-    tp_->parallel_for(h, [&](int y_begin, int y_end) {
-      for (int y = y_begin; y < y_end; ++y)
-        for (int oc = 0; oc < cout; ++oc) {
-          float* o = out->plane(oc) + static_cast<size_t>(y) * w;
-          std::fill(o, o + w, bias ? bias->data[oc] : 0.0f);
-          for (int ic = 0; ic < cin; ++ic) {
-            const float* wk = weight.data + (static_cast<size_t>(oc) * cin + ic) * k * k;
-            for (int ky = 0; ky < k; ++ky) {
-              int sy = y + ky - pad;
-              if constexpr (Reflect) sy = mirror(sy, h);
-              else if (sy < 0 || sy >= h) continue;
-              const float* in = x_data + static_cast<size_t>(ic) * plane + static_cast<size_t>(sy) * w;
-              for (int kx = 0; kx < k; ++kx) {
-                const float wv = wk[ky * k + kx];
-                if constexpr (Reflect) {
-                  for (int xo = 0; xo < w; ++xo) o[xo] += wv * in[mirror(xo + kx - pad, w)];
-                } else {
-                  int dx = kx - pad, x0 = std::max(0, -dx), x1 = std::min(w, w - dx);
-                  if (x1 > x0) axpy(wv, in + x0 + dx, o + x0, x1 - x0);
-                }
-              }
-            }
+    run_rows(plan, [&](int step, int g0, int g1) {
+      const int y = plan.wino ? 2 * step : step, lines = plan.wino ? 4 : k;
+      auto pack = [&](int ic, int xs, int len, float* buf, int pitch) {
+        const float* in = x_data + static_cast<size_t>(ic) * plane;
+        for (int ky = 0; ky < lines; ++ky, buf += pitch) {
+          int sy = y + ky - pad;
+          if (reflect) sy = mirror(sy, h);
+          if (sy < 0 || sy >= h) {
+            std::fill(buf, buf + pitch, 0.0f);
+            continue;
           }
-          activate(o, w, act);
+          const float* row = in + static_cast<size_t>(sy) * w;
+          const int a = std::max(xs - pad, 0), b = std::min(xs + len + pad, w);
+          for (int i = xs - pad; i < a; ++i) buf[i - (xs - pad)] = reflect ? row[mirror(i, w)] : 0.0f;
+          std::memcpy(buf + (a - (xs - pad)), row + a, static_cast<size_t>(b - a) * sizeof(float));
+          for (int i = b; i < xs + len + pad; ++i) buf[i - (xs - pad)] = reflect ? row[mirror(i, w)] : 0.0f;
         }
+      };
+      if (plan.wino) wino_rows(plan, y, g0, g1, pack);
+      else conv_row(plan, y, g0, g1, pack, 1, [](int ky, int kx, int pitch) { return ky * pitch + kx; });
     });
     return out;
   }
 
-  // Fused 1x1 conv on an unnormalized lazy pyramid: upsamples one L1-resident strip at a time.
-  CpuPtr conv1x1_pyramid(const CpuTensor& x, const Param& weight, const Param* bias, Act act) {
+  // 1x1 convolution of an unnormalized lazy pyramid. Both the convolution and the upsampling are linear, so the
+  // upsampled parts are convolved at their own resolution and the few results are upsampled instead.
+  CpuPtr conv1x1_pyramid(const CpuTensor& x, const Param& weight, const Param* bias, const CpuTensor* add, Act act) {
     const CpuPyramid& p = *x.pyramid;
-    const int cout = weight.shape[0], cin = weight.shape[1], H = p.height, W = p.width;
+    const int cout = weight.shape[0], H = p.height, W = p.width;
     CpuPtr out = make(cout, H, W);
-    const float* w_packed = pack_weight(weight);
+    struct Part {
+      CpuPtr low;  // convolved, at the part's resolution
+      AxisTaps tx, ty;
+    };
+    std::vector<Part> parts;
+    std::vector<const float*> direct;  // planes of the full-resolution parts
+    std::vector<float> w_direct;       // their weights, packed [blocks][taps][8]
+    std::vector<int> taps;             // channels of x they are
+    const float* w_all = pack_weight(weight);
     const int blocks = (cout + 7) / 8;
-    const bool avx2 = cpu_has_avx2();
-    (void)avx2;
-
-    // Precompute bilinear taps per part.
-    struct PartTaps {
-      std::vector<int> x0, x1, y0, y1;
-      std::vector<float> lx, ly;
-    };
-    const size_t nparts = p.parts.size();
-    std::vector<PartTaps> ptaps(nparts);
-    auto make_taps = [](int in, int outn, std::vector<int>& i0, std::vector<int>& i1, std::vector<float>& l1) {
-      float s = upsample_ratio(in, outn);
-      i0.resize(outn), i1.resize(outn), l1.resize(outn);
-      for (int d = 0; d < outn; ++d) {
-        float src = s * static_cast<float>(d);
-        i0[d] = std::min(static_cast<int>(src), in - 1);
-        i1[d] = i0[d] + (i0[d] < in - 1 ? 1 : 0);
-        l1[d] = src - static_cast<float>(i0[d]);
+    int c0 = 0;
+    for (size_t i = 0; i < p.parts.size(); ++i) {
+      const CpuTensor& t = *p.parts[i];
+      if (p.scales[i] == 1) {
+        for (int c = 0; c < t.c; ++c) direct.push_back(t.plane(c)), taps.push_back(c0 + c);
+      } else {
+        std::vector<float> w_part(static_cast<size_t>(blocks) * t.c * 8);
+        for (int b = 0; b < blocks; ++b)
+          std::memcpy(w_part.data() + static_cast<size_t>(b) * t.c * 8, w_all + (static_cast<size_t>(b) * x.c + c0) * 8,
+                      static_cast<size_t>(t.c) * 8 * sizeof(float));
+        CpuPtr low = make(cout, t.h, t.w);
+        tp_->parallel_for(t.h, [&](int y0, int y1) {
+          std::vector<const float*> rows(static_cast<size_t>(t.c));
+          for (int y = y0; y < y1; ++y) {
+            for (int c = 0; c < t.c; ++c) rows[c] = t.plane(c) + static_cast<size_t>(y) * t.w;
+            linear_row(rows.data(), t.c, w_part.data(), nullptr, nullptr, Act::None, *low, y, 0, t.w);
+          }
+        });
+        parts.push_back({low, upsample_taps(t.w, W), upsample_taps(t.h, H)});
       }
-    };
-    for (size_t i = 0; i < nparts; ++i) {
-      if (p.scales[i] != 1) {
-        make_taps(p.parts[i]->w, W, ptaps[i].x0, ptaps[i].x1, ptaps[i].lx);
-        make_taps(p.parts[i]->h, H, ptaps[i].y0, ptaps[i].y1, ptaps[i].ly);
-      }
+      c0 += t.c;
     }
+    w_direct.resize(static_cast<size_t>(blocks) * taps.size() * 8);
+    for (int b = 0; b < blocks; ++b)
+      for (size_t t = 0; t < taps.size(); ++t)
+        std::memcpy(&w_direct[(b * taps.size() + t) * 8], w_all + (static_cast<size_t>(b) * x.c + taps[t]) * 8,
+                    8 * sizeof(float));
 
+    ConvPlan plan;
+    plan.w = w_direct.data(), plan.bias = bias, plan.add = add, plan.act = act, plan.out = out.get();
+    plan.cin = static_cast<int>(taps.size()), plan.k = 1, plan.groups = (blocks + kGroup - 1) / kGroup;
     tp_->parallel_for(H, [&](int y0, int y1) {
-      // Scratch strip for all cin channels x kStripW floats (128 * 64 * 4 = 32 KB -> L1/L2).
-      std::vector<float> strip(static_cast<size_t>(cin) * kStripW);
-      std::vector<const float*> strip_rows(static_cast<size_t>(cin));
+      std::vector<ResampledRows> up;
+      up.reserve(parts.size());
+      for (const Part& part : parts)
+        up.emplace_back(k_, part.low->data(), cout, part.low->h, part.low->w, part.tx, part.ty);
+      std::vector<const float*> rows(direct.size() + 1);
       for (int y = y0; y < y1; ++y) {
-        for (int xs = 0; xs < W; xs += kStripW) {
-          const int len = std::min(kStripW, W - xs);
-          int ch_off = 0;
-          for (size_t pi = 0; pi < nparts; ++pi) {
-            const CpuTensor& pt = *p.parts[pi];
-            if (p.scales[pi] == 1) {
-              for (int ch = 0; ch < pt.c; ++ch)
-                strip_rows[ch_off + ch] = pt.plane(ch) + static_cast<size_t>(y) * W;  // direct pointer (offset xs added in gemm)
-            } else {
-              const auto& tp_i = ptaps[pi];
-              const int ry0 = tp_i.y0[y], ry1 = tp_i.y1[y];
-              const float h1 = tp_i.ly[y], h0 = 1.0f - h1;
-              const int* tx0 = tp_i.x0.data() + xs;
-              const int* tx1 = tp_i.x1.data() + xs;
-              const float* tlx = tp_i.lx.data() + xs;
-              for (int ch = 0; ch < pt.c; ++ch) {
-                const float* r0 = pt.plane(ch) + static_cast<size_t>(ry0) * pt.w;
-                const float* r1 = pt.plane(ch) + static_cast<size_t>(ry1) * pt.w;
-                float* dst = strip.data() + static_cast<size_t>(ch_off + ch) * kStripW;
-                for (int i = 0; i < len; ++i) {
-                  const float w1 = tlx[i], w0 = 1.0f - w1;
-                  dst[i] = h0 * (w0 * r0[tx0[i]] + w1 * r0[tx1[i]]) + h1 * (w0 * r1[tx0[i]] + w1 * r1[tx1[i]]);
-                }
-                strip_rows[ch_off + ch] = dst - xs;  // so strip_rows[c] + xs == dst!
-              }
-            }
-            ch_off += pt.c;
-          }
-          for (int ob = 0; ob < blocks; ++ob) {
-            const int oc0 = ob * 8, rem = std::min(8, cout - oc0);
-            float* out_ptrs[8];
-            for (int t = 0; t < rem; ++t) out_ptrs[t] = out->plane(oc0 + t) + static_cast<size_t>(y) * W;
-            const float* w_ob = w_packed + static_cast<size_t>(ob) * cin * 8;
-            const float* b_ob = bias ? bias->data + oc0 : nullptr;
-#if JKP_CPU_AVX2
-            if (avx2) {
-              if (rem > 4) gemm1x1_strip8_avx2(strip_rows.data(), cin, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-              else gemm1x1_strip4_avx2(strip_rows.data(), cin, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-            } else
-#endif
-            {
-              gemm1x1_strip_portable(strip_rows.data(), cin, xs, len, w_ob, b_ob, out_ptrs, rem, act);
-            }
-          }
-        }
+        for (size_t c = 0; c < direct.size(); ++c) rows[c] = direct[c] + static_cast<size_t>(y) * W;
+        for (ResampledRows& u : up) u.seek(y);
+        linear_row(plan, rows.data(), y, 0, plan.groups, 0, W, [&](int block, int xs, int len, float* acc) {
+          for (const ResampledRows& u : up)
+            for (int o = 0; o < std::min(8, cout - block * 8); ++o)
+              u.row(block * 8 + o, xs, len, acc + o * kStrip, true);
+        });
       }
     });
     return out;
   }
 
-  static void upsample_into(ThreadPool& tp, const CpuTensor& x, int scale, float* dst) {
-    const int oh = x.h * scale, ow = x.w * scale;
-    auto taps = [](int in, int outn, std::vector<int>& i0, std::vector<int>& i1, std::vector<float>& l1) {
-      float s = upsample_ratio(in, outn);
-      i0.resize(outn), i1.resize(outn), l1.resize(outn);
-      for (int d = 0; d < outn; ++d) {
-        float src = s * static_cast<float>(d);
-        i0[d] = std::min(static_cast<int>(src), in - 1);
-        i1[d] = i0[d] + (i0[d] < in - 1 ? 1 : 0);
-        l1[d] = src - static_cast<float>(i0[d]);
+  // k x k convolution of an unnormalized lazy pyramid: the upsampled rows are made where they are packed, so the
+  // full-resolution map (0.5 GB for 128 channels at 1 MP) is never stored.
+  CpuPtr conv_pyramid(const CpuTensor& x, const Param& weight, const Param* bias, const CpuTensor* add, Act act,
+                      bool reflect) {
+    const CpuPyramid& p = *x.pyramid;
+    const int k = weight.shape[2], pad = k / 2, H = p.height, W = p.width;
+    CpuPtr out = make(weight.shape[0], H, W);
+    ConvPlan plan = conv_plan(weight, bias, add, act, *out, true);
+    const size_t nparts = p.parts.size();
+    std::vector<AxisTaps> tx(nparts), ty(nparts);
+    std::vector<std::pair<int, int>> where;  // channel of x -> part, channel of the part
+    for (size_t i = 0; i < nparts; ++i) {
+      const CpuTensor& t = *p.parts[i];
+      t.data();
+      if (p.scales[i] != 1) tx[i] = upsample_taps(t.w, W), ty[i] = upsample_taps(t.h, H);
+      for (int c = 0; c < t.c; ++c) where.push_back({static_cast<int>(i), c});
+    }
+    const int lines = plan.wino ? 4 : k;  // input rows per step
+    tp_->parallel_for(plan.steps(), [&](int s0, int s1) {
+      std::vector<std::vector<ResampledRows>> up(nparts);  // [part][row mod lines]
+      for (size_t i = 0; i < nparts; ++i) {
+        const CpuTensor& t = *p.parts[i];
+        if (p.scales[i] == 1) continue;
+        up[i].reserve(static_cast<size_t>(lines));
+        for (int j = 0; j < lines; ++j) up[i].emplace_back(k_, t.data(), t.c, t.h, t.w, tx[i], ty[i]);
       }
-    };
-    std::vector<int> x0, x1, y0, y1;
-    std::vector<float> lx, ly;
-    taps(x.w, ow, x0, x1, lx);
-    taps(x.h, oh, y0, y1, ly);
-    const size_t oplane = static_cast<size_t>(oh) * ow;
-    tp.parallel_for(oh, [&](int y_begin, int y_end) {
-      for (int c = 0; c < x.c; ++c) {
-        const float* in_c = x.plane(c);
-        float* out_c = dst + static_cast<size_t>(c) * oplane;
-        for (int y = y_begin; y < y_end; ++y) {
-          const float* r0 = in_c + static_cast<size_t>(y0[y]) * x.w;
-          const float* r1 = in_c + static_cast<size_t>(y1[y]) * x.w;
-          float* o = out_c + static_cast<size_t>(y) * ow;
-          const float h1 = ly[y], h0 = 1.0f - h1;
-          for (int i = 0; i < ow; ++i) {
-            const float w1 = lx[i], w0 = 1.0f - w1;
-            o[i] = h0 * (w0 * r0[x0[i]] + w1 * r0[x1[i]]) + h1 * (w0 * r1[x0[i]] + w1 * r1[x1[i]]);
+      for (int step = s0; step < s1; ++step) {
+        const int y = plan.wino ? 2 * step : step;
+        int sy[17];
+        for (int ky = 0; ky < lines; ++ky) {
+          sy[ky] = reflect ? mirror(y + ky - pad, H) : y + ky - pad;
+          if (sy[ky] < 0 || sy[ky] >= H) sy[ky] = -1;
+          else
+            for (auto& u : up)
+              if (!u.empty()) u[static_cast<size_t>(sy[ky] % lines)].seek(sy[ky]);
+        }
+        auto pack = [&](int ic, int xs, int len, float* buf, int pitch) {
+          const int part = where[ic].first, c = where[ic].second;
+          const CpuTensor& t = *p.parts[part];
+          const int a = std::max(xs - pad, 0), b = std::min(xs + len + pad, W);
+          for (int ky = 0; ky < lines; ++ky, buf += pitch) {
+            if (sy[ky] < 0) {
+              std::fill(buf, buf + pitch, 0.0f);
+              continue;
+            }
+            float* dst = buf - (xs - pad);  // dst[column]
+            const float* row = nullptr;
+            const ResampledRows* u = nullptr;
+            if (p.scales[part] == 1) row = t.plane(c) + static_cast<size_t>(sy[ky]) * W;
+            else u = &up[part][static_cast<size_t>(sy[ky] % lines)];
+            auto edge = [&](int i) {
+              if (!reflect) dst[i] = 0.0f;
+              else if (row) dst[i] = row[mirror(i, W)];
+              else u->row(c, mirror(i, W), 1, dst + i, false);
+            };
+            for (int i = xs - pad; i < a; ++i) edge(i);
+            if (row) std::memcpy(dst + a, row + a, static_cast<size_t>(b - a) * sizeof(float));
+            else u->row(c, a, b - a, dst + a, false);
+            for (int i = b; i < xs + len + pad; ++i) edge(i);
           }
+        };
+        if (plan.wino) wino_rows(plan, y, 0, plan.groups, pack);
+        else conv_row(plan, y, 0, plan.groups, pack, 1, [](int ky, int kx, int pitch) { return ky * pitch + kx; });
+      }
+    });
+    return out;
+  }
+
+  static void resample(const CpuKernels& k, ThreadPool& tp, const CpuTensor& x, const AxisTaps& tx, const AxisTaps& ty,
+                       float* dst) {
+    const int oh = static_cast<int>(ty.l.size()), ow = static_cast<int>(tx.l.size());
+    const float* src = x.data();
+    // Ranges of rows of one channel, so that each thread's resampled rows stay in its cache.
+    const int per = std::max(1, (oh + 3) / 4), pieces = (oh + per - 1) / per;
+    tp.parallel_for(x.c * pieces, [&](int t0, int t1) {
+      for (int t = t0; t < t1; ++t) {
+        const int c = t / pieces, y0 = t % pieces * per, y1 = std::min(oh, y0 + per);
+        ResampledRows r(k, src + static_cast<size_t>(c) * x.h * x.w, 1, x.h, x.w, tx, ty);
+        for (int y = y0; y < y1; ++y) {
+          r.seek(y);
+          r.row(0, 0, ow, dst + (static_cast<size_t>(c) * oh + y) * ow, false);
         }
       }
     });
   }
 
-  static void l2_normalize_crop_into(ThreadPool& tp, const float* src, int c, int h, int w, int left, int top,
-                                     int ow, int oh, float* dst) {
+  static void upsample_into(const CpuKernels& k, ThreadPool& tp, const CpuTensor& x, int scale, float* dst) {
+    resample(k, tp, x, upsample_taps(x.w, x.w * scale), upsample_taps(x.h, x.h * scale), dst);
+  }
+
+  static void l2_normalize_crop_into(ThreadPool& tp, const float* src, int c, int h, int w,
+                                     int left, int top, int ow, int oh, float* dst) {
     const size_t splane = static_cast<size_t>(h) * w;
     const size_t oplane = static_cast<size_t>(oh) * ow;
     tp.parallel_for(oh, [&](int y0, int y1) {
@@ -2644,7 +1934,7 @@ class CpuOps : public Ops {
       if (p.scales[i] == 1) {
         std::memcpy(cat + pos, x.data(), values * sizeof(float));
       } else {
-        upsample_into(*tp, x, p.scales[i], cat + pos);
+        upsample_into(cpu_kernels(), *tp, x, p.scales[i], cat + pos);
       }
       pos += values;
     }
@@ -2654,9 +1944,10 @@ class CpuOps : public Ops {
     }
   }
 
+  const CpuKernels& k_ = cpu_kernels();
   std::shared_ptr<ThreadPool> tp_;
   CpuPoolPtr pool_;
-  std::map<const float*, std::vector<float>> packed_weights_;
+  std::map<const float*, std::vector<float>> packed_weights_, winograd_weights_;
   CpuProfiler prof_;
 };
 

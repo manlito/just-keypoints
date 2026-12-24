@@ -39,7 +39,7 @@ SDDH runs only on the K detected keypoints, not on the dense map.
 include/jkp/jkp.h        C API (the only public header)
 src/core/                weights loader, tensor/buffer abstractions, model registry
 src/models/aliked/       ALIKED graph (built from shared ops); future detectors get a sibling folder
-src/backend/cpu/         plain C++ reference (correctness oracle, WASM fallback)
+src/backend/cpu/         C++ reference (correctness oracle, WASM fallback); cpu_kernels.inl holds the vector kernels
 src/backend/cuda/        .cu kernels
 src/backend/metal/        .metal shaders + Objective-C++ glue
 src/backend/webgpu/      .wgsl shaders + thin C++ glue (Dawn native / Emscripten)
@@ -443,7 +443,8 @@ one app. just-ba already ships a WebGPU backend built this way (its document 16,
   the driver. WebGPU is in no wheel. The toolkit comes from NVIDIA's redistributable archives
   (`packaging/fetch_cuda.py`) and `packaging/variant.py` turns `pyproject.toml` into a CUDA package.
 - **Release**: `.github/workflows/release.yml` runs on every push to main (a merge included) and publishes;
-  pushes that change only the notes, `docs/`, `tools/` or `web/` release nothing. By hand,
+  pushes that change only the notes, `docs/`, `tools/`, `web/` or `.github/` release nothing, so after a change to
+  the workflow itself, start it by hand. By hand,
   `gh workflow run release` builds and tests every wheel without publishing (`-f publish=true` publishes).
   The workflow chooses the version (`packaging/version.py`): the highest of the tags `vX.Y.Z` and the three
   packages' versions on PyPI with its patch bumped, or `project(VERSION)` in CMakeLists.txt when that is higher,
@@ -626,7 +627,8 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - The ALIKED graph (`src/models/aliked/`) is written once against `src/core/ops.h`; a GPU backend implements
   that interface (about a dozen operations, including `detect` and `describe`). Expect to revise the interface
   when the first GPU backend shows what it needs (preallocation, fused operations).
-- The library is built with `-ffp-contract=off` so results do not depend on FMA availability.
+- The library is built with `-ffp-contract=off`, so the compiler never fuses on its own. Since the 2026-12 speedups the
+  CPU's vector kernels fuse explicitly where the instruction set has it (see those notes).
 - The CLI decodes images with a vendored `stb_image.h`; the library itself has no image-decoding code.
 - `tests/golden_test.cpp` checks every stage against a golden dump and is the main debugging tool for new backends.
 
@@ -636,7 +638,8 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
   runtime library. The `Ops` interface did not need to change.
 - Kernels keep the float32 operation order of the CPU backend and are compiled with `--fmad=false`, so the
   two backends differ only through `exp()` (SELU, sigmoid, soft-argmax). That is what makes the keypoint
-  sets identical; keep it when optimizing (M5), or accept and measure the difference there.
+  sets identical; keep it when optimizing (M5), or accept and measure the difference there. (Since the 2026-12
+  speedups the convolutions fuse; see those notes.)
 - Selection runs on the device: block-wise ordered compaction for threshold mode; radix select on the
   float bits, then a rank sort of the kept keypoints, for top-k and for the cap. Ties resolve in raster
   order as on the CPU. Read back per image: N keypoints, N descriptors and a few counters.
@@ -655,7 +658,7 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - The shader source is embedded in the library (`cmake/embed_text.cmake`) and compiled at `jkp_create`
   with `newLibraryWithSource`, so building needs no Metal toolchain (`xcodebuild -downloadComponent
   MetalToolchain` is not installed on the M5). Compile options: safe math mode, precise math functions,
-  and `#pragma METAL fp contract(off)` in the source. As on CUDA, results differ from the CPU backend only
+  and `#pragma METAL fp contract(off)` in the source (convolutions call `fma` since the 2026-12 speedups). As on CUDA, results differ from the CPU backend only
   through `exp()`. Precompiling a `.metallib` (when the toolchain is present) would save the compile at startup.
 - All buffers use shared storage: the image is written and results are read in place, with no copies.
   Work is encoded into one command buffer with serial dispatch and committed only when the host needs a
@@ -789,6 +792,70 @@ Source: https://github.com/cvg/RaCo (3DV 2026, Apache-2.0), reviewed at commit `
 - Not checked: Edge, Safari, Firefox, Chrome on Windows and Linux, a browser without WebGPU at all (only the
   hidden `navigator.gpu` above), and the camera (needs a device and a permission prompt).
 - RaCo in the demo: added with R6; see the notes from R6.
+
+## Notes on the 2026-12 speedups (CPU, Metal, WebGPU)
+
+- **Fused multiply-add.** Until then no backend but WebGPU fused, so that CPU, CUDA and Metal agreed almost bit for
+  bit. That cost up to half the arithmetic rate, and the reference is PyTorch, which fuses. Now the CPU kernels and
+  Metal's convolutions fuse in FP32 as well; CUDA FP32 followed later (next section). Errors against the reference
+  forward pass did not change; the backends differ from each other by a few roundings more. The XFeat test's
+  FP32 bound is 3e-5 (relative, was 1e-5) and 0.05 % unpaired keypoints, for every backend.
+- **CPU.** One source of vector kernels (`cpu_kernels.inl`) is compiled per instruction set: AVX-512 and AVX2 (chosen at
+  run time), and a base version for NEON, SSE2 and WebAssembly SIMD. Convolutions take strips of 96 pixels and blocks
+  of 8 output channels, with the input channels packed into the L1 cache. The pyramid stays lazy: a 1x1 convolution of
+  it runs at each part's own resolution, a 3x3 one makes the upsampled rows as it needs them. Wide 3x3 layers (32
+  channels or more on both sides) use Winograd F(2x2, 3x3). The thread pool hands out work in shrinking pieces, which
+  suits machines with fast and slow cores.
+- **Metal.** The `simdgroup_matrix` kernels with 16 output rows, before only for FP16, also run in FP32. Those with 32
+  rows stay FP16 only: beside FP32 inputs their sums do not fit the registers, and they are 2-4 times slower. The
+  residual 1x1 convolution adds in the same pass.
+- **WebGPU.** The residual 1x1 convolution and the 5x5 reflect convolution are single passes, 12-channel layers get
+  12-channel tiles, the 1x1 convolution of the pyramid runs at each part's resolution, and bind groups are cached
+  from the second image of a size on.
+- **Speed**, M5 Pro, ms at 640x480 / 1920x1080, top-k 1000, old and new builds alternated:
+
+  | Model | CPU | Metal FP32 | Metal FP16 | WebGPU FP32 | WebGPU FP16 |
+  |---|---|---|---|---|---|
+  | ALIKED, before | 38.6 / 203.0 | 6.1 / 24.2 | 4.1 / 14.4 | 6.3 / 23.0 | 5.8 / 20.1 |
+  | ALIKED, now | 11.3 / 60.4 | 5.0 / 19.5 | 4.1 / 14.3 | 6.3 / 22.9 | 5.9 / 20.5 |
+  | XFeat, before | 14.9 / 85.2 | 3.0 / 9.4 | 1.8 / 5.7 | 3.3 / 10.0 | 3.2 / 9.4 |
+  | XFeat, now | 4.2 / 18.8 | 2.0 / 7.4 | 1.8 / 5.7 | 3.3 / 10.0 | 3.3 / 9.5 |
+  | RaCo, before | 261.3 / 2055.0 | 34.5 / 222.0 | | 28.2 / 175.2 | |
+  | RaCo, now | 63.2 / 453.9 | 22.7 / 151.0 | | 25.7 / 159.6 | |
+
+  In WebAssembly (Chromium, one thread, a cloud x86-64 machine, 640x480) the CPU backend went from 2184 to 353 ms for
+  ALIKED, 698 to 87 ms for XFeat and 21.7 to 2.0 s for RaCo.
+- **Tried and dropped:** Winograd on Metal and WebGPU. One threadgroup load feeds one multiply-add there, where the direct
+  kernels share it among four pixels; on the M5 Pro it was up to 26 % slower (XFeat, Metal FP16, 1080p), and gained only
+  0.3 ms for XFeat on WebGPU at 640x480.
+- **Not checked:** the MSVC build of the CPU kernels. (CUDA against the new CPU backend: checked, next section.)
+
+## Notes on the 2026-12 CUDA speedups
+
+Measured on an NVIDIA L4 (`sm_89`, CUDA 13.2). It runs into its 72 W limit and drops from 2040 to about 1300 MHz, so
+fewer multiplications and less memory traffic pay off, and tuning single instructions hardly does.
+
+- **Fused multiply-add** in the FP32 convolutions, by calling `fmaf` in `mac()`; the rest of the file keeps
+  `--fmad=false`.
+- **Deferred layers.** `conv2d` does not run small full-resolution convolutions at once. Two 3x3 layers in a row, with
+  their residual, then run as one kernel (`k_conv3x3_pair`; FP32, or no tensor cores), and the pyramid's first part
+  (1x1, 16 -> 32) is computed by its readers. With tensor cores the pair is slower than two `mma.sync` kernels.
+- **Winograd F(2x2, 3x3)** for FP32 3x3 layers with 32 channels or more on both sides and at least 1024 pixels
+  (`k_conv3x3_wino`). The first version, with 4 input channels per step and the weights loaded after the pixels, was
+  slower than the direct kernel at full resolution: it waited for memory. Loading both together, 8 channels at a time,
+  made it 1.2-1.6 times faster than the direct one. It takes 43 KB of shared memory per block.
+- **RaCo's 128 -> 64 convolution of the pyramid.** For the parts upsampled 8 and 32 times, the convolution is split into
+  its 9 taps, computed at the part's own resolution, and upsampled last. With Winograd for the other two parts, this
+  layer went from 33 to 20 ms at 1080p.
+- **Accuracy.** 18 of 18 tests pass, golden files included. On 13 images, old and new builds against the CPU backend:
+  the same FP32 keypoint sets for ALIKED and XFeat, one keypoint of difference in one image for RaCo (both builds), and
+  errors of the same size.
+- **Speed**, L4, ms at 640x480 / 1920x1080, top-k 1000, old and new builds alternated: ALIKED FP32 3.2 / 17.6 to
+  2.4 / 12.8, FP16 1.7 / 8.2 to 1.7 / 7.5; XFeat FP32 1.5 / 6.0 to 1.2 / 4.6, FP16 0.7 / 2.7 unchanged; RaCo
+  15.5 / 115.7 to 9.6 / 67.3. Peak GPU memory of ALIKED FP32 at 1080p went from 1320 to 904 MiB, RaCo from 2368 to
+  2192 MiB.
+- **Not checked:** speed on other GPUs (the kernels compile for `sm_75`, `sm_80` and `sm_120`), CUDA 12 and Windows builds,
+  and the original PyTorch models on whole images (only the golden files, which come from them).
 
 ## Open questions (decide during implementation)
 

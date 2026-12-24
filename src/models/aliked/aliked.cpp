@@ -44,6 +44,7 @@ TensorPtr Aliked::block(Ops& ops, const TensorPtr& x, int i) const {
   TensorPtr y = apply(ops, x, conv1_[i], Act::Selu);
   if (i == 0) return apply(ops, y, conv2_[i], Act::Selu);
   y = apply(ops, y, conv2_[i], Act::None);
+  if (!down_[i].off_w) return ops.conv2d_add(x, *down_[i].w, down_[i].b, y, Act::Selu);
   return ops.add(y, apply(ops, x, down_[i], Act::None), Act::Selu);
 }
 

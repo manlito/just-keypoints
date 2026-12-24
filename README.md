@@ -17,18 +17,17 @@ Documentation: <https://just-keypoints.pages.dev> ([live demo](https://just-keyp
 Status: the CPU reference backend and the CUDA, Metal and WebGPU backends work and match the original ALIKED.
 WebGPU runs natively (Dawn) and in the browser (WebAssembly).
 
-Milliseconds per image with 1000 keypoints (image in host memory to keypoints and descriptors in host memory):
+Milliseconds per image with 1000 keypoints (image in host memory to keypoints and descriptors in host memory), and in
+parentheses how many times faster that is than the original ALIKED in PyTorch on the same GPU:
 
-| Size | Metal FP32 | Metal FP16 | PyTorch MPS | CUDA FP32 | CUDA FP16 | PyTorch CUDA |
-|---|---|---|---|---|---|---|
-| 640x480 | 6.4 | 4.1 | 13.1 | 10.5 | 6.4 | 15.6 |
-| 1024x768 | 10.9 | 6.7 | 28.9 | 14.9 | 12.3 | 31.8 |
-| 1920x1080 | 24.7 | 14.7 | 74.8 | 34.2 | 28.4 | 77.3 |
+| Size | M5 Pro, Metal FP32 | M5 Pro, Metal FP16 | RTX 2070 Max-Q, CUDA FP32 | RTX 2070 Max-Q, CUDA FP16 |
+|---|---|---|---|---|
+| 640x480 | 5.0 (2.6x) | 4.1 (3.2x) | 10.5 (1.5x) | 6.4 (2.4x) |
+| 1024x768 | 8.8 (3.3x) | 6.6 (4.4x) | 14.9 (2.1x) | 12.3 (2.6x) |
+| 1920x1080 | 19.5 (3.8x) | 14.3 (5.2x) | 34.2 (2.3x) | 28.4 (2.7x) |
 
-Metal and MPS on an M5 Pro, CUDA on an RTX 2070 Max-Q laptop; PyTorch runs the original ALIKED. Details in [PLAN.md](PLAN.md), M5.
-WebGPU (native, Dawn): on the M5 Pro (Metal) 6.4 / 10.5 / 23.5 ms in FP32, 5.9 / 9.2 / 20.6 ms in FP16
-(in Chrome about 12 ms at 640x480); on the RTX 2070 Max-Q (Vulkan) 12.6 / 18.4 / 42.2 ms in FP32,
-11.3 / 16.4 / 37.9 ms in FP16.
+An RTX 4090 takes 1.7 / 2.5 / 5.4 ms in FP32 and 1.0 / 1.4 / 2.8 ms in FP16. The CPU, WebGPU, the other models and
+the NVIDIA L4 are in [Accuracy and speed](https://just-keypoints.pages.dev/accuracy-and-speed).
 
 ## Build
 
@@ -91,6 +90,9 @@ JKP_CUDA_PROFILE=1 build/release/jkp bench image.png --backend cuda     # kernel
 JKP_WEBGPU_PROFILE=2 build/release/jkp bench image.png --backend webgpu # kernel time per operation
 ```
 
+On x86-64 the CPU backend picks AVX-512, AVX2 or SSE2 code at run time; `JKP_CPU_ISA=avx512|avx2|base` forces one.
+`JKP_WEBGPU_SOFTWARE=1` lets the WebGPU backend run on a software adapter (slow; to test it without a GPU).
+
 Options: `--backend cpu|cuda|metal|webgpu`, `--device N`, `--precision fp32|fp16`, `--top-k K`, `--scores-th T`, `--n-limit N`, `--grid CxR`, `--weights file.jkpw`, `--threads N`, `--gray`.
 
 ## C API
@@ -139,8 +141,8 @@ Browser: `jkp.create({ topK: 2048, grid: [16, 12], ... })`.
 FP32 is the default on every backend and matches the original network: the same keypoints, positions within
 3e-4 px. `--precision fp16` (C API: `config.precision = JKP_PRECISION_FP16`, GPU backends only; WebGPU needs the
 `shader-f16` feature) stores feature
-maps and weights as 16-bit floats (and uses `simdgroup_matrix` on Apple Silicon Metal and Tensor Core WMMA on
-Turing+ CUDA GPUs). It is 30-50 % faster (up to ~2x on Metal and CUDA for smaller images and XFeat) and its results
+maps and weights as 16-bit floats (and uses `simdgroup_matrix` on Apple Silicon Metal and PTX Tensor Core `mma.sync`
+on Turing+ CUDA GPUs). It is 30-50 % faster (up to ~2x on Metal and CUDA for smaller images and XFeat) and its results
 differ slightly: about 99.8 % of the
 keypoints are the same, those move by about 0.001 px (median), and their descriptors differ by about 1e-5 in
 cosine similarity. `ctest -R fp16` measures this on your machine.
@@ -246,9 +248,11 @@ pixel centres of that image, given in the original image's pixels. Milliseconds 
 
 | Size | CPU | Metal FP32 | Metal FP16 | WebGPU FP32 | PyTorch MPS |
 |---|---|---|---|---|---|
-| 640x480 | 13.2 | 3.0 | 1.8 | 3.4 | 4.3 |
-| 1024x768 | 31.0 | 4.4 | 2.7 | 4.5 | 5.5 |
-| 1920x1080 | 64.3 | 9.5 | 5.8 | 10.3 | 9.9 |
+| 640x480 | 4.2 | 2.0 | 1.8 | 3.3 | 4.3 |
+| 1024x768 | 7.9 | 3.2 | 2.7 | 4.4 | 5.5 |
+| 1920x1080 | 18.8 | 7.4 | 5.7 | 10.0 | 9.9 |
+
+On an RTX 4090 (CUDA 13.2, `sm_89`): 1.0 / 1.4 / 2.4 ms in FP32 and 0.5 / 0.7 / 1.4 ms in FP16.
 
 In the C API set `config.model = "xfeat"` (`dim` is 64); in Python `Extractor(model="xfeat")`; in the browser
 `jkp.create({ weightsUrl: 'xfeat.jkpw' })`.
